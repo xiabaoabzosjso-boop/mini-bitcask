@@ -170,6 +170,54 @@ void TestResponseEncoders() {
     EXPECT_EQ(bitcask::EncodeNullBulkString(), std::string("$-1\r\n"));
 }
 
+void TestMaxFrameBoundaryAndPayloadCap() {
+    EXPECT_TRUE(bitcask::kMaxRespFrameBytes >=
+                bitcask::kMaxRespCommandBytes + bitcask::kMaxRespSizeLineBytes +
+                    bitcask::kMaxRespArrayLength * (bitcask::kMaxRespSizeLineBytes + 2U));
+
+    // Exact boundary: kMaxRespArrayLength (16384) arguments totaling kMaxRespCommandBytes (128 MiB).
+    const std::size_t arg_len = bitcask::kMaxRespCommandBytes / bitcask::kMaxRespArrayLength;
+    EXPECT_EQ(arg_len * bitcask::kMaxRespArrayLength, bitcask::kMaxRespCommandBytes);
+
+    const std::string elem = "$" + std::to_string(arg_len) + "\r\n" + std::string(arg_len, 'A') + "\r\n";
+    std::string max_wire = "*" + std::to_string(bitcask::kMaxRespArrayLength) + "\r\n";
+    max_wire.reserve(max_wire.size() + bitcask::kMaxRespArrayLength * elem.size());
+    for (std::size_t i = 0; i < bitcask::kMaxRespArrayLength; ++i) {
+        max_wire.append(elem);
+    }
+    EXPECT_TRUE(max_wire.size() > bitcask::kMaxRespCommandBytes + 65536U);
+    EXPECT_TRUE(max_wire.size() <= bitcask::kMaxRespFrameBytes);
+
+    std::vector<std::string> args;
+    std::size_t consumed = 0;
+    EXPECT_EQ(bitcask::ParseRespCommand(max_wire, args, consumed), bitcask::RespParseStatus::Ok);
+    EXPECT_EQ(consumed, max_wire.size());
+    EXPECT_EQ(args.size(), bitcask::kMaxRespArrayLength);
+    EXPECT_EQ(args.front().size(), arg_len);
+    EXPECT_EQ(args.back().size(), arg_len);
+
+    // 32-digit leading-zero header succeeds; 33-digit header fails.
+    const std::string zeros_31(bitcask::kMaxRespHeaderDigits - 1U, '0');
+    const std::string max_digits_cmd =
+        "*" + zeros_31 + "1\r\n$" + zeros_31 + "4\r\nPING\r\n";
+    EXPECT_EQ(bitcask::ParseRespCommand(max_digits_cmd, args, consumed),
+              bitcask::RespParseStatus::Ok);
+    EXPECT_EQ(args, (std::vector<std::string>{"PING"}));
+
+    const std::string too_many_digits_cmd =
+        "*0" + zeros_31 + "1\r\n$4\r\nPING\r\n";
+    EXPECT_EQ(bitcask::ParseRespCommand(too_many_digits_cmd, args, consumed),
+              bitcask::RespParseStatus::Error);
+
+    // Total payload exceeding kMaxRespCommandBytes by 1 byte returns Error.
+    const std::string over_payload_wire =
+        "*3\r\n$67108864\r\n" + std::string(64ULL * 1024ULL * 1024ULL, 'X') +
+        "\r\n$67108864\r\n" + std::string(64ULL * 1024ULL * 1024ULL, 'Y') +
+        "\r\n$1\r\nZ\r\n";
+    EXPECT_EQ(bitcask::ParseRespCommand(over_payload_wire, args, consumed),
+              bitcask::RespParseStatus::Error);
+}
+
 }  // namespace
 
 int main() {
@@ -179,6 +227,7 @@ int main() {
     TestStickyAndPipelinedPackets();
     TestInvalidFormatsAndOverflowGuards();
     TestResponseEncoders();
+    TestMaxFrameBoundaryAndPayloadCap();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " assertion(s) failed.\n";

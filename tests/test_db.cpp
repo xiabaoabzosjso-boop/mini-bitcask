@@ -77,6 +77,25 @@ void AppendBytes(const std::filesystem::path& file_path, const std::vector<std::
     EXPECT_TRUE(static_cast<bool>(out));
 }
 
+std::vector<std::uint8_t> ReadAllBytes(const std::filesystem::path& file_path) {
+    std::ifstream in(file_path, std::ios::binary);
+    EXPECT_TRUE(in.is_open());
+    return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(in),
+                                     std::istreambuf_iterator<char>());
+}
+
+void WriteAllBytes(const std::filesystem::path& file_path,
+                   const std::vector<std::uint8_t>& bytes) {
+    std::ofstream out(file_path, std::ios::binary | std::ios::trunc);
+    EXPECT_TRUE(out.is_open());
+    if (!bytes.empty()) {
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+    }
+    out.flush();
+    EXPECT_TRUE(static_cast<bool>(out));
+}
+
 void TestBasicCrudAndEdgeCases() {
     TempDir temp;
     const std::filesystem::path db_dir = temp.Path() / "nested" / "db";
@@ -337,6 +356,115 @@ void TestOpenRejectsRegularFilePath() {
     EXPECT_TRUE(db == nullptr);
 }
 
+void TestMiddleRecordCorruptionPreservesFile() {
+    // Subcase 1: 3 records, corrupt middle record's value payload -> Corruption & file intact.
+    {
+        TempDir temp;
+        const std::filesystem::path& db_dir = temp.Path();
+        const std::filesystem::path data_file = db_dir / "000001.data";
+
+        {
+            std::unique_ptr<bitcask::DB> db;
+            EXPECT_EQ(bitcask::DB::Open(db_dir, db), bitcask::Status::Ok);
+            EXPECT_EQ(db->Put("m1", "first_value"), bitcask::Status::Ok);
+            EXPECT_EQ(db->Put("m2", "second_value_payload"), bitcask::Status::Ok);
+            EXPECT_EQ(db->Put("m3", "third_value"), bitcask::Status::Ok);
+            db->Close();
+        }
+
+        const std::size_t rec1_size = bitcask::kRecordHeaderSize + 2U + 11U;
+        std::vector<std::uint8_t> bytes = ReadAllBytes(data_file);
+        EXPECT_TRUE(bytes.size() > rec1_size + bitcask::kRecordHeaderSize + 10U);
+        // Flip one byte inside m2's value payload.
+        bytes[rec1_size + bitcask::kRecordHeaderSize + 2U + 4U] ^= 0x01U;
+        WriteAllBytes(data_file, bytes);
+
+        std::unique_ptr<bitcask::DB> db;
+        EXPECT_EQ(bitcask::DB::Open(db_dir, db), bitcask::Status::Corruption);
+        EXPECT_TRUE(db == nullptr);
+        EXPECT_EQ(ReadAllBytes(data_file), bytes);
+    }
+
+    // Subcase 2: corrupt middle record's ValueSize so it overshoots EOF while m3 remains valid.
+    {
+        TempDir temp;
+        const std::filesystem::path& db_dir = temp.Path();
+        const std::filesystem::path data_file = db_dir / "000001.data";
+
+        {
+            std::unique_ptr<bitcask::DB> db;
+            EXPECT_EQ(bitcask::DB::Open(db_dir, db), bitcask::Status::Ok);
+            EXPECT_EQ(db->Put("m1", "first_value"), bitcask::Status::Ok);
+            EXPECT_EQ(db->Put("m2", "second_value_payload"), bitcask::Status::Ok);
+            EXPECT_EQ(db->Put("m3", "third_value"), bitcask::Status::Ok);
+            db->Close();
+        }
+
+        const std::size_t rec1_size = bitcask::kRecordHeaderSize + 2U + 11U;
+        std::vector<std::uint8_t> bytes = ReadAllBytes(data_file);
+        WriteUint32LE(bytes.data() + rec1_size + 9U, 999999U);
+        WriteAllBytes(data_file, bytes);
+
+        std::unique_ptr<bitcask::DB> db;
+        EXPECT_EQ(bitcask::DB::Open(db_dir, db), bitcask::Status::Corruption);
+        EXPECT_TRUE(db == nullptr);
+        EXPECT_EQ(ReadAllBytes(data_file), bytes);
+    }
+
+    // Subcase 3: uncommitted batch record followed by a valid committed Normal record.
+    {
+        TempDir temp;
+        const std::filesystem::path& db_dir = temp.Path();
+        const std::filesystem::path data_file = db_dir / "000001.data";
+
+        {
+            std::unique_ptr<bitcask::DB> db;
+            EXPECT_EQ(bitcask::DB::Open(db_dir, db), bitcask::Status::Ok);
+            EXPECT_EQ(db->Put("a", "1"), bitcask::Status::Ok);
+            db->Close();
+        }
+
+        AppendBytes(data_file,
+                    bitcask::EncodeRecord({bitcask::RecordFlags::BatchPut, "orphan_b", "2"}));
+        AppendBytes(data_file,
+                    bitcask::EncodeRecord({bitcask::RecordFlags::Normal, "c", "3"}));
+        const std::vector<std::uint8_t> expected_bytes = ReadAllBytes(data_file);
+
+        std::unique_ptr<bitcask::DB> db;
+        EXPECT_EQ(bitcask::DB::Open(db_dir, db), bitcask::Status::Corruption);
+        EXPECT_TRUE(db == nullptr);
+        EXPECT_EQ(ReadAllBytes(data_file), expected_bytes);
+    }
+
+    // Subcase 4: multiple consecutive corrupt records at end (cannot confirm single tail record).
+    {
+        TempDir temp;
+        const std::filesystem::path& db_dir = temp.Path();
+        const std::filesystem::path data_file = db_dir / "000001.data";
+
+        {
+            std::unique_ptr<bitcask::DB> db;
+            EXPECT_EQ(bitcask::DB::Open(db_dir, db), bitcask::Status::Ok);
+            EXPECT_EQ(db->Put("m1", "first_value"), bitcask::Status::Ok);
+            EXPECT_EQ(db->Put("m2", "second_value"), bitcask::Status::Ok);
+            EXPECT_EQ(db->Put("m3", "third_value"), bitcask::Status::Ok);
+            db->Close();
+        }
+
+        const std::size_t rec1_size = bitcask::kRecordHeaderSize + 2U + 11U;
+        const std::size_t rec2_size = bitcask::kRecordHeaderSize + 2U + 12U;
+        std::vector<std::uint8_t> bytes = ReadAllBytes(data_file);
+        bytes[rec1_size + bitcask::kRecordHeaderSize + 3U] ^= 0x01U;
+        bytes[rec1_size + rec2_size + bitcask::kRecordHeaderSize + 3U] ^= 0x01U;
+        WriteAllBytes(data_file, bytes);
+
+        std::unique_ptr<bitcask::DB> db;
+        EXPECT_EQ(bitcask::DB::Open(db_dir, db), bitcask::Status::Corruption);
+        EXPECT_TRUE(db == nullptr);
+        EXPECT_EQ(ReadAllBytes(data_file), bytes);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -345,6 +473,7 @@ int main() {
     TestTailCorruptionRecovery();
     TestReadTamperDetection();
     TestOpenRejectsRegularFilePath();
+    TestMiddleRecordCorruptionPreservesFile();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed.\n";

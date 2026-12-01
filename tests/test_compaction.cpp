@@ -395,6 +395,283 @@ void TestCompactEmptyAndAllDeleted() {
     db->Close();
 }
 
+void CreateDirectoryBlocker(const std::filesystem::path& blocker_path) {
+    std::error_code ec;
+    std::filesystem::create_directories(blocker_path, ec);
+    EXPECT_TRUE(!ec);
+    std::ofstream marker(blocker_path / "blocker.txt", std::ios::binary | std::ios::trunc);
+    EXPECT_TRUE(marker.is_open());
+    marker << "block";
+    marker.flush();
+    EXPECT_TRUE(static_cast<bool>(marker));
+}
+
+void TestCompactionPartialPublishFailurePreservesOrder() {
+    // Subcase 1: 000002.data goes live, then 000002.hint fails to publish.
+    {
+        TempDir temp;
+        const std::filesystem::path& db_dir = temp.Path();
+
+        std::unique_ptr<bitcask::DB> db;
+        EXPECT_EQ(bitcask::DB::Open(db_dir, db), bitcask::Status::Ok);
+        EXPECT_EQ(db->Put("keep", "v_keep"), bitcask::Status::Ok);
+        EXPECT_EQ(db->Put("update_me", "v_old"), bitcask::Status::Ok);
+        EXPECT_EQ(db->Put("delete_me", "v_gone"), bitcask::Status::Ok);
+
+        const std::filesystem::path blocker = db_dir / "000002.hint";
+        CreateDirectoryBlocker(blocker);
+
+        EXPECT_EQ(db->Compact(), bitcask::Status::IoError);
+        EXPECT_TRUE(std::filesystem::exists(db_dir / "000002.data"));
+
+        std::error_code ec;
+        std::filesystem::remove_all(blocker, ec);
+        EXPECT_TRUE(!ec);
+
+        // Same DB object updates one key and deletes another after fault clears.
+        EXPECT_EQ(db->Put("update_me", "v_new"), bitcask::Status::Ok);
+        EXPECT_EQ(db->Del("delete_me"), bitcask::Status::Ok);
+
+        std::string val;
+        EXPECT_EQ(db->Get("keep", val), bitcask::Status::Ok);
+        EXPECT_EQ(val, "v_keep");
+        EXPECT_EQ(db->Get("update_me", val), bitcask::Status::Ok);
+        EXPECT_EQ(val, "v_new");
+        EXPECT_EQ(db->Get("delete_me", val), bitcask::Status::NotFound);
+        db->Close();
+        db.reset();
+
+        // Restart: residual 000002.data must not overwrite v_new or resurrect delete_me.
+        EXPECT_EQ(bitcask::DB::Open(db_dir, db), bitcask::Status::Ok);
+        EXPECT_EQ(db->Get("keep", val), bitcask::Status::Ok);
+        EXPECT_EQ(val, "v_keep");
+        EXPECT_EQ(db->Get("update_me", val), bitcask::Status::Ok);
+        EXPECT_EQ(val, "v_new");
+        EXPECT_EQ(db->Get("delete_me", val), bitcask::Status::NotFound);
+
+        // Subsequent compaction cleans up the residual published segment too.
+        EXPECT_EQ(db->Compact(), bitcask::Status::Ok);
+        EXPECT_TRUE(!std::filesystem::exists(db_dir / "000002.data"));
+        db->Close();
+    }
+
+    // Subcase 2: first segment (000002.data + .hint) succeeds, second segment fails, then retry Compact.
+    {
+        TempDir temp;
+        const std::filesystem::path& db_dir = temp.Path();
+
+        bitcask::Options opts;
+        opts.max_file_size = 64;
+        std::unique_ptr<bitcask::DB> db;
+        EXPECT_EQ(bitcask::DB::Open(db_dir, opts, db), bitcask::Status::Ok);
+        EXPECT_EQ(db->Put("s1", std::string(40, 'a')), bitcask::Status::Ok);
+        EXPECT_EQ(db->Put("s2", std::string(40, 'b')), bitcask::Status::Ok);
+        EXPECT_EQ(db->Put("s3", std::string(40, 'c')), bitcask::Status::Ok);
+
+        // Note: initial 3 puts occupy 000001, 000002, 000003. Compact outputs start at 000004, 000005...
+        const std::filesystem::path blocker = db_dir / "000005.data";
+        CreateDirectoryBlocker(blocker);
+
+        EXPECT_EQ(db->Compact(), bitcask::Status::IoError);
+        EXPECT_TRUE(std::filesystem::exists(db_dir / "000004.data"));
+        EXPECT_TRUE(std::filesystem::exists(db_dir / "000004.hint"));
+
+        std::error_code ec;
+        std::filesystem::remove_all(blocker, ec);
+        EXPECT_TRUE(!ec);
+
+        EXPECT_EQ(db->Put("s1", "updated_after_partial_compact"), bitcask::Status::Ok);
+        EXPECT_EQ(db->Del("s2"), bitcask::Status::Ok);
+        db->Close();
+        db.reset();
+
+        // Reopen BEFORE retrying Compact: residual 000004.data/.hint must not clobber updates.
+        EXPECT_EQ(bitcask::DB::Open(db_dir, opts, db), bitcask::Status::Ok);
+        std::string val;
+        EXPECT_EQ(db->Get("s1", val), bitcask::Status::Ok);
+        EXPECT_EQ(val, "updated_after_partial_compact");
+        EXPECT_EQ(db->Get("s2", val), bitcask::Status::NotFound);
+        EXPECT_EQ(db->Get("s3", val), bitcask::Status::Ok);
+        EXPECT_EQ(val, std::string(40, 'c'));
+
+        // Subsequent compaction cleans up all stale segments including 000004.*.
+        EXPECT_EQ(db->Compact(), bitcask::Status::Ok);
+        EXPECT_TRUE(!std::filesystem::exists(db_dir / "000004.data"));
+        EXPECT_TRUE(!std::filesystem::exists(db_dir / "000004.hint"));
+        db->Close();
+        db.reset();
+
+        EXPECT_EQ(bitcask::DB::Open(db_dir, opts, db), bitcask::Status::Ok);
+        EXPECT_EQ(db->Get("s1", val), bitcask::Status::Ok);
+        EXPECT_EQ(val, "updated_after_partial_compact");
+        EXPECT_EQ(db->Get("s2", val), bitcask::Status::NotFound);
+        EXPECT_EQ(db->Get("s3", val), bitcask::Status::Ok);
+        EXPECT_EQ(val, std::string(40, 'c'));
+        db->Close();
+    }
+}
+
+std::string g_fail_remove_filename;
+
+bool MatchRemoveFaultFilename(const std::filesystem::path& path) {
+    return !g_fail_remove_filename.empty() &&
+           path.filename().u8string() == g_fail_remove_filename;
+}
+
+class ScopedRemoveFault {
+public:
+    explicit ScopedRemoveFault(const std::string& filename) {
+        g_fail_remove_filename = filename;
+        bitcask::detail::SetTestRemoveFaultHook(&MatchRemoveFaultFilename);
+    }
+
+    ~ScopedRemoveFault() {
+        bitcask::detail::SetTestRemoveFaultHook(nullptr);
+        g_fail_remove_filename.clear();
+    }
+
+    ScopedRemoveFault(const ScopedRemoveFault&) = delete;
+    ScopedRemoveFault& operator=(const ScopedRemoveFault&) = delete;
+};
+
+void TestRotationCreationFailureKeepsDbUsable() {
+    TempDir temp;
+    const std::filesystem::path& db_dir = temp.Path();
+
+    bitcask::Options opts;
+    opts.max_file_size = 64;
+    std::unique_ptr<bitcask::DB> db;
+    EXPECT_EQ(bitcask::DB::Open(db_dir, opts, db), bitcask::Status::Ok);
+    EXPECT_EQ(db->Put("k1", std::string(30, 'a')), bitcask::Status::Ok);
+
+    const std::filesystem::path rot_blocker = db_dir / "000002.data";
+    CreateDirectoryBlocker(rot_blocker);
+
+    // Next write requires rotation to 000002.data, which fails.
+    EXPECT_EQ(db->Put("k2", std::string(30, 'b')), bitcask::Status::IoError);
+
+    // Original DB handle remains usable for reads of existing records.
+    std::string val;
+    EXPECT_EQ(db->Get("k1", val), bitcask::Status::Ok);
+    EXPECT_EQ(val, std::string(30, 'a'));
+    EXPECT_EQ(db->Get("k2", val), bitcask::Status::NotFound);
+
+    // Clear the blocker and verify writes and compaction succeed and persist.
+    std::error_code ec;
+    std::filesystem::remove_all(rot_blocker, ec);
+    EXPECT_TRUE(!ec);
+
+    EXPECT_EQ(db->Put("k2", std::string(30, 'b')), bitcask::Status::Ok);
+    EXPECT_EQ(db->Put("k3", std::string(30, 'c')), bitcask::Status::Ok);
+    EXPECT_EQ(db->Compact(), bitcask::Status::Ok);
+    db->Close();
+    db.reset();
+
+    EXPECT_EQ(bitcask::DB::Open(db_dir, opts, db), bitcask::Status::Ok);
+    EXPECT_EQ(db->Get("k1", val), bitcask::Status::Ok);
+    EXPECT_EQ(val, std::string(30, 'a'));
+    EXPECT_EQ(db->Get("k2", val), bitcask::Status::Ok);
+    EXPECT_EQ(val, std::string(30, 'b'));
+    EXPECT_EQ(db->Get("k3", val), bitcask::Status::Ok);
+    EXPECT_EQ(val, std::string(30, 'c'));
+    db->Close();
+}
+
+void TestCompactionOldFileDeleteFailureKeepsDbUsable() {
+    // Subcase 1: fail removing 000001.data during compaction -> stops ascending cleanup,
+    // preserves active handle & new index, supports reads/writes, retries cleanup later.
+    {
+        TempDir temp;
+        const std::filesystem::path& db_dir = temp.Path();
+
+        bitcask::Options opts;
+        opts.max_file_size = 64;
+        std::unique_ptr<bitcask::DB> db;
+        EXPECT_EQ(bitcask::DB::Open(db_dir, opts, db), bitcask::Status::Ok);
+        EXPECT_EQ(db->Put("d1", std::string(40, 'x')), bitcask::Status::Ok);
+        EXPECT_EQ(db->Put("d2", std::string(40, 'y')), bitcask::Status::Ok);
+        EXPECT_EQ(db->Put("d3", std::string(40, 'z')), bitcask::Status::Ok);
+        EXPECT_EQ(db->Put("d1", "d1_v2"), bitcask::Status::Ok);
+        EXPECT_EQ(db->Del("d2"), bitcask::Status::Ok);
+
+        {
+            ScopedRemoveFault fault("000001.data");
+            EXPECT_EQ(db->Compact(), bitcask::Status::IoError);
+        }
+
+        // Ascending cleanup stopped at 000001.data, so 000001..000004 were not partially deleted
+        // out of order.
+        EXPECT_TRUE(std::filesystem::exists(db_dir / "000001.data"));
+        EXPECT_TRUE(std::filesystem::exists(db_dir / "000002.data"));
+        EXPECT_TRUE(std::filesystem::exists(db_dir / "000003.data"));
+        EXPECT_TRUE(std::filesystem::exists(db_dir / "000004.data"));
+
+        // Original DB object still reads existing records and accepts new writes.
+        std::string val;
+        EXPECT_EQ(db->Get("d1", val), bitcask::Status::Ok);
+        EXPECT_EQ(val, "d1_v2");
+        EXPECT_EQ(db->Get("d2", val), bitcask::Status::NotFound);
+        EXPECT_EQ(db->Get("d3", val), bitcask::Status::Ok);
+        EXPECT_EQ(val, std::string(40, 'z'));
+
+        EXPECT_EQ(db->Put("d4", "after_delete_failure"), bitcask::Status::Ok);
+        EXPECT_EQ(db->Del("d3"), bitcask::Status::Ok);
+
+        // Retry compaction after fault clears: old files (including pending 000001..000004) are removed.
+        EXPECT_EQ(db->Compact(), bitcask::Status::Ok);
+        EXPECT_TRUE(!std::filesystem::exists(db_dir / "000001.data"));
+        EXPECT_TRUE(!std::filesystem::exists(db_dir / "000002.data"));
+        EXPECT_TRUE(!std::filesystem::exists(db_dir / "000003.data"));
+        EXPECT_TRUE(!std::filesystem::exists(db_dir / "000004.data"));
+        db->Close();
+        db.reset();
+
+        EXPECT_EQ(bitcask::DB::Open(db_dir, opts, db), bitcask::Status::Ok);
+        EXPECT_EQ(db->Get("d1", val), bitcask::Status::Ok);
+        EXPECT_EQ(val, "d1_v2");
+        EXPECT_EQ(db->Get("d2", val), bitcask::Status::NotFound);
+        EXPECT_EQ(db->Get("d3", val), bitcask::Status::NotFound);
+        EXPECT_EQ(db->Get("d4", val), bitcask::Status::Ok);
+        EXPECT_EQ(val, "after_delete_failure");
+        db->Close();
+    }
+
+    // Subcase 2: all keys deleted so new_file_sizes is empty and active_write_offset_ == 0 after
+    // cleanup failure -> subsequent Compact() with no new writes still retries pending cleanup.
+    {
+        TempDir temp;
+        const std::filesystem::path& db_dir = temp.Path();
+
+        std::unique_ptr<bitcask::DB> db;
+        EXPECT_EQ(bitcask::DB::Open(db_dir, db), bitcask::Status::Ok);
+        EXPECT_EQ(db->Put("only", "val"), bitcask::Status::Ok);
+        EXPECT_EQ(db->Del("only"), bitcask::Status::Ok);
+
+        {
+            ScopedRemoveFault fault("000001.data");
+            EXPECT_EQ(db->Compact(), bitcask::Status::IoError);
+        }
+        EXPECT_TRUE(std::filesystem::exists(db_dir / "000001.data"));
+        EXPECT_TRUE(std::filesystem::exists(db_dir / "000002.data"));
+
+        std::string val;
+        EXPECT_EQ(db->Get("only", val), bitcask::Status::NotFound);
+
+        EXPECT_EQ(db->Compact(), bitcask::Status::Ok);
+        EXPECT_TRUE(!std::filesystem::exists(db_dir / "000001.data"));
+        EXPECT_TRUE(std::filesystem::exists(db_dir / "000002.data"));
+        EXPECT_EQ(db->Put("fresh", "ok"), bitcask::Status::Ok);
+        db->Close();
+        db.reset();
+
+        EXPECT_EQ(bitcask::DB::Open(db_dir, db), bitcask::Status::Ok);
+        EXPECT_EQ(db->Get("only", val), bitcask::Status::NotFound);
+        EXPECT_EQ(db->Get("fresh", val), bitcask::Status::Ok);
+        EXPECT_EQ(val, "ok");
+        db->Close();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -404,6 +681,9 @@ int main() {
     TestCleanupStaleTempFilesOnOpen();
     TestOldReadOnlyCorruptionVsActiveTailTruncation();
     TestCompactEmptyAndAllDeleted();
+    TestCompactionPartialPublishFailurePreservesOrder();
+    TestRotationCreationFailureKeepsDbUsable();
+    TestCompactionOldFileDeleteFailureKeepsDbUsable();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed.\n";

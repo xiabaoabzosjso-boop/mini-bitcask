@@ -305,6 +305,188 @@ def shutdown_and_verify_exit(host: str, port: int, proc: subprocess.Popen) -> No
     assert_true(rc == 0, f"Server exited with non-zero code {rc}, stderr={stderr_out!r}")
 
 
+def test_shutdown_wakes_blocked_send(server_path: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="bitcask_server_blocked_send_") as tmp:
+        db_dir = Path(tmp) / "db"
+        proc1: Optional[subprocess.Popen] = None
+        proc2: Optional[subprocess.Popen] = None
+        stalled_sock: Optional[socket.socket] = None
+        try:
+            proc1, host1, port1 = start_server(
+                server_path, db_dir, extra_args=["--max-file-size", "16777216"]
+            )
+            big_val = b"B" * (4 * 1024 * 1024)
+            with RespClient(host1, port1, timeout=15.0) as client:
+                assert_true(
+                    client.execute("SET", "big_payload", big_val) == ("+", "OK"),
+                    "SET big_payload failed",
+                )
+
+            # Open a client that triggers large outbound replies and refuses to read them,
+            # filling TCP send/recv buffers so its server worker stalls in SendAll.
+            stalled_sock = socket.create_connection((host1, port1), timeout=5.0)
+            try:
+                stalled_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            except OSError:
+                pass
+            stalled_sock.sendall(encode_resp_command("GET", "big_payload") * 16)
+            time.sleep(0.2)
+
+            with RespClient(host1, port1, timeout=5.0) as ctrl:
+                assert_true(
+                    ctrl.execute("SET", "persisted_after_stall", "ok_val") == ("+", "OK"),
+                    "SET persisted_after_stall failed",
+                )
+                assert_true(
+                    ctrl.execute("SHUTDOWN") == ("+", "OK"),
+                    "SHUTDOWN while another thread is blocked sending should reply +OK",
+                )
+
+            rc = proc1.wait(timeout=5.0)
+            stderr_out = proc1.stderr.read() if proc1.stderr else ""
+            if proc1.stdout is not None:
+                proc1.stdout.close()
+            if proc1.stderr is not None:
+                proc1.stderr.close()
+            proc1 = None
+            assert_true(rc == 0, f"Server hung or failed on shutdown: rc={rc}, stderr={stderr_out!r}")
+
+            stalled_sock.close()
+            stalled_sock = None
+
+            # Restart and verify all persisted data remains readable.
+            proc2, host2, port2 = start_server(server_path, db_dir)
+            with RespClient(host2, port2, timeout=15.0) as client:
+                assert_true(
+                    client.execute("GET", "big_payload") == ("$", big_val),
+                    "big_payload mismatch after blocked-send shutdown restart",
+                )
+                assert_true(
+                    client.execute("GET", "persisted_after_stall") == ("$", b"ok_val"),
+                    "persisted_after_stall mismatch after restart",
+                )
+            shutdown_and_verify_exit(host2, port2, proc2)
+            proc2 = None
+        finally:
+            if stalled_sock is not None:
+                try:
+                    stalled_sock.close()
+                except OSError:
+                    pass
+            stop_server_process(proc1)
+            stop_server_process(proc2)
+
+
+def test_resp_frame_limits(server_path: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="bitcask_server_frame_limits_") as tmp:
+        db_dir = Path(tmp) / "db"
+        proc: Optional[subprocess.Popen] = None
+        try:
+            proc, host, port = start_server(
+                server_path, db_dir, extra_args=["--max-file-size", "268435456"]
+            )
+
+            # Build a legal MSET frame with 16383 arguments (8191 pairs) and exact 128 MiB payload.
+            # Header + CRLF overhead exceeds 64 KiB (~131 KiB), testing the legal frame boundary.
+            max_payload = 128 * 1024 * 1024
+            num_pairs = 8191
+            keys = [f"k{i:04d}".encode("ascii") for i in range(num_pairs)]
+            used = 4 + sum(len(k) for k in keys)  # "MSET" + keys
+            rem = max_payload - used
+            val_len = rem // num_pairs
+            last_extra = rem % num_pairs
+
+            def build_mset_wire(fill_byte: bytes) -> bytes:
+                chunks = [f"*{1 + 2 * num_pairs}\r\n$4\r\nMSET\r\n".encode("ascii")]
+                std_val = fill_byte * val_len
+                std_val_hdr = f"${val_len}\r\n".encode("ascii")
+                last_val = fill_byte * (val_len + last_extra)
+                last_val_hdr = f"${val_len + last_extra}\r\n".encode("ascii")
+                for idx, k in enumerate(keys):
+                    chunks.append(f"${len(k)}\r\n".encode("ascii"))
+                    chunks.append(k)
+                    chunks.append(b"\r\n")
+                    if idx + 1 == num_pairs:
+                        chunks.append(last_val_hdr)
+                        chunks.append(last_val)
+                    else:
+                        chunks.append(std_val_hdr)
+                        chunks.append(std_val)
+                    chunks.append(b"\r\n")
+                return b"".join(chunks)
+
+            wire_mset_1 = build_mset_wire(b"A")
+            assert_true(
+                len(wire_mset_1) > max_payload + 65536,
+                f"Expected wire frame > 128 MiB + 64 KiB, got {len(wire_mset_1)}",
+            )
+
+            # 1. Legal boundary frame (128 MiB payload + >64 KiB protocol overhead).
+            with RespClient(host, port, timeout=30.0) as client:
+                client.sock.sendall(wire_mset_1)
+                assert_true(
+                    client.read_response() == ("+", "OK"),
+                    "Legal 128 MiB boundary MSET was rejected",
+                )
+                got0 = client.execute("GET", "k0000")
+                assert_true(got0 == ("$", b"A" * val_len), "Boundary MSET k0000 mismatch")
+                got_last = client.execute("GET", f"k{num_pairs - 1:04d}")
+                assert_true(
+                    got_last == ("$", b"A" * (val_len + last_extra)),
+                    "Boundary MSET last key mismatch",
+                )
+
+            # 2. Same-read cross-frame: boundary MSET + trailing PING sent together across final read.
+            wire_mset_2 = build_mset_wire(b"B")
+            wire_ping = encode_resp_command("PING", "after_boundary")
+            tail_window = 16384
+            prefix_part = memoryview(wire_mset_2)[: len(wire_mset_2) - tail_window]
+            cross_tail = wire_mset_2[len(wire_mset_2) - tail_window :] + wire_ping
+            with RespClient(host, port, timeout=30.0) as client:
+                client.sock.sendall(prefix_part)
+                time.sleep(0.02)
+                client.sock.sendall(cross_tail)
+                assert_true(
+                    client.read_response() == ("+", "OK"),
+                    "Cross-frame boundary MSET failed",
+                )
+                assert_true(
+                    client.read_response() == ("$", b"after_boundary"),
+                    "Cross-frame trailing PING failed",
+                )
+
+            # 3. Truly over-limit frames (payload > 128 MiB and single arg > 64 MiB).
+            with RespClient(host, port, timeout=10.0) as client:
+                over_cmd_header = (
+                    b"*3\r\n$67108864\r\n"
+                    + (b"X" * (64 * 1024 * 1024))
+                    + b"\r\n$67108864\r\n"
+                    + (b"Y" * (64 * 1024 * 1024))
+                    + b"\r\n$1\r\nZ\r\n"
+                )
+                try:
+                    client.sock.sendall(over_cmd_header)
+                except OSError:
+                    pass
+                resp = client.read_response()
+                assert_true(resp[0] == "-", f"Expected error for >128 MiB payload, got {resp!r}")
+
+            with RespClient(host, port, timeout=10.0) as client:
+                client.sock.sendall(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$67108865\r\n")
+                resp = client.read_response()
+                assert_true(resp[0] == "-", f"Expected error for >64 MiB bulk, got {resp!r}")
+
+            with RespClient(host, port, timeout=10.0) as client:
+                client.sock.sendall(b"*16385\r\n$4\r\nPING\r\n")
+                resp = client.read_response()
+                assert_true(resp[0] == "-", f"Expected error for >16384 array, got {resp!r}")
+
+            shutdown_and_verify_exit(host, port, proc)
+            proc = None
+        finally:
+            stop_server_process(proc)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="TCP/RESP2 integration tests for bitcask_server.")
     parser.add_argument("--server", required=True, help="Path to bitcask_server executable")
@@ -365,6 +547,9 @@ def main() -> int:
         finally:
             stop_server_process(proc1)
             stop_server_process(proc2)
+
+    test_shutdown_wakes_blocked_send(server_path)
+    test_resp_frame_limits(server_path)
 
     print(f"All Python TCP/RESP2 server tests passed (server={server_path}).")
     return 0

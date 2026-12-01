@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <memory>
+#include <set>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -56,6 +57,9 @@ public:
 private:
     std::FILE* fp_ = nullptr;
 };
+
+using TestRemoveFaultHook = bool (*)(const std::filesystem::path& path);
+void SetTestRemoveFaultHook(TestRemoveFaultHook hook) noexcept;
 
 }  // namespace detail
 
@@ -163,6 +167,7 @@ private:
                                    const std::string& expected_key,
                                    Record* out_record,
                                    std::vector<std::uint8_t>* out_raw_bytes) const;
+    Status CleanupPendingOldFiles();
 
     mutable std::shared_mutex rw_mutex_;
     std::filesystem::path dir_;
@@ -173,6 +178,7 @@ private:
     std::uint64_t active_write_offset_ = 0;
     std::unordered_map<std::string, IndexEntry> index_;
     std::unordered_map<std::uint32_t, std::uint64_t> historical_file_sizes_;
+    std::set<std::uint32_t> pending_cleanup_file_ids_;
 };
 
 }  // namespace bitcask

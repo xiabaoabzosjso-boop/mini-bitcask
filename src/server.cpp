@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstring>
 #include <list>
@@ -25,6 +26,7 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -38,9 +40,10 @@ namespace bitcask {
 namespace {
 
 inline constexpr int kPollIntervalMs = 20;
+inline constexpr int kShutdownReplyTimeoutMs = 1000;
 inline constexpr std::size_t kRecvChunkSize = 65536;
 inline constexpr std::size_t kSendChunkSize = 1024U * 1024U;
-inline constexpr std::size_t kMaxRecvBufferBytes = kMaxRespCommandBytes + 65536U;
+inline constexpr std::size_t kMaxRecvBufferBytes = kMaxRespFrameBytes + kRecvChunkSize;
 
 #ifdef _WIN32
 using NativeSocket = SOCKET;
@@ -185,65 +188,179 @@ WaitResult WaitReadable(NativeSocket sock, int timeout_ms) noexcept {
 #endif
 }
 
-bool SendAll(NativeSocket sock, const std::string& data) noexcept {
-    std::size_t offset = 0;
-    while (offset < data.size()) {
-        const std::size_t remaining = data.size() - offset;
-        const std::size_t chunk = std::min(remaining, kSendChunkSize);
+WaitResult WaitWritable(NativeSocket sock, int timeout_ms) noexcept {
 #ifdef _WIN32
-        const int sent = ::send(sock, data.data() + offset, static_cast<int>(chunk), 0);
-        if (sent <= 0) {
-            if (sent == SOCKET_ERROR && ::WSAGetLastError() == WSAEINTR) {
-                continue;
-            }
+    fd_set writefds;
+    fd_set exceptfds;
+    FD_ZERO(&writefds);
+    FD_ZERO(&exceptfds);
+    FD_SET(sock, &writefds);
+    FD_SET(sock, &exceptfds);
+    timeval tv{};
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    const int rc = ::select(0, nullptr, &writefds, &exceptfds, &tv);
+    if (rc > 0) {
+        return WaitResult::Ready;
+    }
+    if (rc == 0) {
+        return WaitResult::Timeout;
+    }
+    return WaitResult::Error;
+#else
+    struct pollfd pfd{};
+    pfd.fd = sock;
+    pfd.events = POLLOUT;
+    const int rc = ::poll(&pfd, 1, timeout_ms);
+    if (rc > 0) {
+        return WaitResult::Ready;
+    }
+    if (rc == 0 || errno == EINTR) {
+        return WaitResult::Timeout;
+    }
+    return WaitResult::Error;
+#endif
+}
+
+bool SetNonBlocking(NativeSocket sock) noexcept {
+#ifdef _WIN32
+    u_long mode = 1;
+    return ::ioctlsocket(sock, FIONBIO, &mode) == 0;
+#else
+    const int flags = ::fcntl(sock, F_GETFL, 0);
+    if (flags < 0) {
+        return false;
+    }
+    return ::fcntl(sock, F_SETFL, flags | O_NONBLOCK) == 0;
+#endif
+}
+
+bool SendAll(NativeSocket sock,
+             const std::string& data,
+             const std::atomic<bool>* stop_flag,
+             int timeout_ms = -1) noexcept {
+    const auto start = std::chrono::steady_clock::now();
+    std::size_t offset = 0;
+
+    while (offset < data.size()) {
+        if (stop_flag != nullptr && stop_flag->load(std::memory_order_acquire)) {
             return false;
         }
-        offset += static_cast<std::size_t>(sent);
+
+        const std::size_t remaining = data.size() - offset;
+        const std::size_t chunk = std::min(remaining, kSendChunkSize);
+        bool would_block = false;
+#ifdef _WIN32
+        const int sent = ::send(sock, data.data() + offset, static_cast<int>(chunk), 0);
+        if (sent > 0) {
+            offset += static_cast<std::size_t>(sent);
+            continue;
+        }
+        if (sent == 0) {
+            return false;
+        }
+        const int err = ::WSAGetLastError();
+        if (err == WSAEINTR) {
+            continue;
+        }
+        if (err == WSAEWOULDBLOCK) {
+            would_block = true;
+        } else {
+            return false;
+        }
 #else
         int flags = 0;
 #ifdef MSG_NOSIGNAL
         flags |= MSG_NOSIGNAL;
 #endif
         const ssize_t sent = ::send(sock, data.data() + offset, chunk, flags);
-        if (sent < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return false;
+        if (sent > 0) {
+            offset += static_cast<std::size_t>(sent);
+            continue;
         }
         if (sent == 0) {
             return false;
         }
-        offset += static_cast<std::size_t>(sent);
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            would_block = true;
+        } else {
+            return false;
+        }
 #endif
+
+        if (would_block) {
+            int wait_ms = kPollIntervalMs;
+            if (timeout_ms >= 0) {
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::steady_clock::now() - start)
+                                         .count();
+                if (elapsed >= static_cast<long long>(timeout_ms)) {
+                    return false;
+                }
+                const long long remaining_ms = static_cast<long long>(timeout_ms) - elapsed;
+                wait_ms = static_cast<int>(
+                    std::min<long long>(static_cast<long long>(kPollIntervalMs), remaining_ms));
+                if (wait_ms <= 0) {
+                    wait_ms = 1;
+                }
+            }
+            if (WaitWritable(sock, wait_ms) == WaitResult::Error) {
+                return false;
+            }
+        }
     }
     return true;
 }
 
-/// Returns >0 on bytes read, 0 on clean EOF, -1 on socket error.
-int RecvSome(NativeSocket sock, char* buf, std::size_t cap, std::size_t& out_bytes) noexcept {
+enum class RecvStatus : std::uint8_t {
+    Data,
+    WouldBlock,
+    Eof,
+    Error,
+};
+
+RecvStatus RecvSome(NativeSocket sock,
+                    char* buf,
+                    std::size_t cap,
+                    std::size_t& out_bytes) noexcept {
     out_bytes = 0;
     for (;;) {
 #ifdef _WIN32
         const int n = ::recv(sock, buf, static_cast<int>(cap), 0);
         if (n < 0) {
-            if (::WSAGetLastError() == WSAEINTR) {
+            const int err = ::WSAGetLastError();
+            if (err == WSAEINTR) {
                 continue;
             }
-            return -1;
+            if (err == WSAEWOULDBLOCK) {
+                return RecvStatus::WouldBlock;
+            }
+            return RecvStatus::Error;
+        }
+        if (n == 0) {
+            return RecvStatus::Eof;
         }
         out_bytes = static_cast<std::size_t>(n);
-        return (n == 0) ? 0 : 1;
+        return RecvStatus::Data;
 #else
         const ssize_t n = ::recv(sock, buf, cap, 0);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
             }
-            return -1;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return RecvStatus::WouldBlock;
+            }
+            return RecvStatus::Error;
+        }
+        if (n == 0) {
+            return RecvStatus::Eof;
         }
         out_bytes = static_cast<std::size_t>(n);
-        return (n == 0) ? 0 : 1;
+        return RecvStatus::Data;
 #endif
     }
 }
@@ -298,9 +415,26 @@ const char* StatusToString(Status status) noexcept {
 }
 
 struct ClientSession {
+    std::mutex socket_mutex;
     ScopedSocket socket;
     std::thread thread;
     std::atomic<bool> finished{false};
+
+    void Interrupt() noexcept {
+        std::lock_guard<std::mutex> lock(socket_mutex);
+        if (socket.IsValid()) {
+#ifdef _WIN32
+            (void)::shutdown(socket.Get(), SD_BOTH);
+#else
+            (void)::shutdown(socket.Get(), SHUT_RDWR);
+#endif
+        }
+    }
+
+    void CloseSocket() noexcept {
+        std::lock_guard<std::mutex> lock(socket_mutex);
+        socket.Reset();
+    }
 };
 
 }  // namespace
@@ -316,8 +450,11 @@ struct BitcaskServer::Impl {
     std::list<std::unique_ptr<ClientSession>> sessions;
     bool started = false;
 
-    std::string ExecuteCommand(const std::vector<std::string>& args, bool& out_close_conn) {
+    std::string ExecuteCommand(const std::vector<std::string>& args,
+                               bool& out_close_conn,
+                               bool& out_trigger_shutdown) {
         out_close_conn = false;
+        out_trigger_shutdown = false;
         const std::string cmd = ToUpperAscii(args[0]);
 
         if (cmd == "PING") {
@@ -417,7 +554,7 @@ struct BitcaskServer::Impl {
             if (args.size() != 1U) {
                 return EncodeError("wrong number of arguments for 'shutdown' command");
             }
-            stop_requested.store(true, std::memory_order_release);
+            out_trigger_shutdown = true;
             out_close_conn = true;
             return EncodeSimpleString("OK");
         }
@@ -441,13 +578,19 @@ struct BitcaskServer::Impl {
             }
 
             std::size_t bytes_read = 0;
-            const int recv_rc = RecvSome(sock, chunk.data(), chunk.size(), bytes_read);
-            if (recv_rc <= 0) {
+            const RecvStatus recv_status = RecvSome(sock, chunk.data(), chunk.size(), bytes_read);
+            if (recv_status == RecvStatus::WouldBlock) {
+                continue;
+            }
+            if (recv_status != RecvStatus::Data) {
                 break;
             }
 
             if (recv_buffer.size() > kMaxRecvBufferBytes - bytes_read) {
-                (void)SendAll(sock, EncodeError("protocol error: command too large"));
+                (void)SendAll(sock,
+                              EncodeError("protocol error: command too large"),
+                              &stop_requested,
+                              kShutdownReplyTimeoutMs);
                 break;
             }
             recv_buffer.append(chunk.data(), bytes_read);
@@ -461,7 +604,10 @@ struct BitcaskServer::Impl {
                     break;
                 }
                 if (parse_status == RespParseStatus::Error) {
-                    (void)SendAll(sock, EncodeError("protocol error"));
+                    (void)SendAll(sock,
+                                  EncodeError("protocol error"),
+                                  &stop_requested,
+                                  kShutdownReplyTimeoutMs);
                     should_close = true;
                     break;
                 }
@@ -476,12 +622,15 @@ struct BitcaskServer::Impl {
                 }
 
                 bool close_after_reply = false;
-                const std::string reply = ExecuteCommand(args, close_after_reply);
-                if (!SendAll(sock, reply)) {
-                    should_close = true;
-                    break;
+                bool trigger_shutdown = false;
+                const std::string reply =
+                    ExecuteCommand(args, close_after_reply, trigger_shutdown);
+                const int send_timeout_ms = trigger_shutdown ? kShutdownReplyTimeoutMs : -1;
+                const bool sent_ok = SendAll(sock, reply, &stop_requested, send_timeout_ms);
+                if (trigger_shutdown) {
+                    stop_requested.store(true, std::memory_order_release);
                 }
-                if (close_after_reply) {
+                if (!sent_ok || close_after_reply) {
                     should_close = true;
                     break;
                 }
@@ -490,9 +639,16 @@ struct BitcaskServer::Impl {
             if (should_close) {
                 break;
             }
+            if (recv_buffer.size() >= kMaxRespFrameBytes) {
+                (void)SendAll(sock,
+                              EncodeError("protocol error: command too large"),
+                              &stop_requested,
+                              kShutdownReplyTimeoutMs);
+                break;
+            }
         }
 
-        session->socket.Reset();
+        session->CloseSocket();
         session->finished.store(true, std::memory_order_release);
     }
 
@@ -517,6 +673,11 @@ struct BitcaskServer::Impl {
         {
             std::lock_guard<std::mutex> lock(sessions_mutex);
             remaining_sessions.swap(sessions);
+        }
+        for (auto& session : remaining_sessions) {
+            if (session) {
+                session->Interrupt();
+            }
         }
         for (auto& session : remaining_sessions) {
             if (session && session->thread.joinable()) {
@@ -676,6 +837,9 @@ Status BitcaskServer::Serve(const volatile std::sig_atomic_t* external_stop) {
             continue;
         }
 
+        if (!SetNonBlocking(client_sock.Get())) {
+            continue;
+        }
         EnableTcpNoDelay(client_sock.Get());
 
         auto session = std::make_unique<ClientSession>();

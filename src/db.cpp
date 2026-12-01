@@ -1,6 +1,7 @@
 #include "bitcask/db.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
@@ -194,6 +195,141 @@ Status ScanDirectoryFiles(const std::filesystem::path& dir, std::vector<DataFile
     return Status::Ok;
 }
 
+bool IsStructurallyValidRecord(const Record& candidate) noexcept {
+    if (candidate.flags == RecordFlags::BatchCommit) {
+        return candidate.key.empty() && candidate.value.size() == 4U;
+    }
+    return !candidate.key.empty();
+}
+
+Status HasValidRecordAfter(const std::filesystem::path& data_path,
+                           std::uint64_t scan_start,
+                           std::uint64_t file_size,
+                           bool& out_found_valid) {
+    out_found_valid = false;
+    if (scan_start >= file_size || file_size - scan_start < kRecordHeaderSize) {
+        return Status::Ok;
+    }
+
+    std::ifstream scan_in(data_path, std::ios::binary);
+    if (!scan_in.is_open()) {
+        return Status::IoError;
+    }
+    if (scan_start > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+        return Status::IoError;
+    }
+    scan_in.seekg(static_cast<std::streamoff>(scan_start), std::ios::beg);
+    if (!scan_in) {
+        return Status::IoError;
+    }
+
+    constexpr std::size_t kChunkReadSize = 65536U;
+    constexpr std::size_t kOverlap = kRecordHeaderSize - 1U;
+    std::vector<std::uint8_t> window(kOverlap + kChunkReadSize);
+    std::size_t window_len = 0;
+    std::uint64_t window_base_offset = scan_start;
+    std::uint64_t next_read_offset = scan_start;
+
+    std::vector<std::uint8_t> candidate_buf;
+    Record candidate_record;
+
+    while (next_read_offset < file_size) {
+        const std::uint64_t to_read_u64 =
+            std::min<std::uint64_t>(kChunkReadSize, file_size - next_read_offset);
+        const std::size_t to_read = static_cast<std::size_t>(to_read_u64);
+
+        scan_in.read(reinterpret_cast<char*>(window.data() + window_len),
+                     static_cast<std::streamsize>(to_read));
+        if (scan_in.gcount() != static_cast<std::streamsize>(to_read) || !scan_in) {
+            return Status::IoError;
+        }
+
+        window_len += to_read;
+        next_read_offset += to_read_u64;
+
+        if (window_len < kRecordHeaderSize) {
+            continue;
+        }
+
+        const std::size_t max_start = window_len - kRecordHeaderSize;
+        for (std::size_t i = 0; i <= max_start; ++i) {
+            const std::uint8_t* h = window.data() + i;
+            const std::uint8_t raw_flags = h[4];
+            if (raw_flags > static_cast<std::uint8_t>(RecordFlags::BatchCommit)) {
+                continue;
+            }
+
+            const std::uint64_t abs_pos = window_base_offset + static_cast<std::uint64_t>(i);
+            const std::uint64_t payload_avail = file_size - abs_pos - kRecordHeaderSize;
+            const std::uint64_t cand_key_size = ReadUint32LE(h + 5);
+            const std::uint64_t cand_value_size = ReadUint32LE(h + 9);
+            if (cand_key_size > payload_avail ||
+                cand_value_size > payload_avail - cand_key_size) {
+                continue;
+            }
+
+            if (raw_flags == static_cast<std::uint8_t>(RecordFlags::BatchCommit)) {
+                if (cand_key_size != 0ULL || cand_value_size != 4ULL) {
+                    continue;
+                }
+            } else if (cand_key_size == 0ULL) {
+                continue;
+            }
+
+            const std::uint64_t cand_total_u64 =
+                kRecordHeaderSize + cand_key_size + cand_value_size;
+            if (cand_total_u64 > std::numeric_limits<std::uint32_t>::max() ||
+                cand_total_u64 > std::numeric_limits<std::size_t>::max()) {
+                continue;
+            }
+            const std::size_t cand_total = static_cast<std::size_t>(cand_total_u64);
+
+            std::size_t cand_consumed = 0;
+            DecodeStatus cand_ds = DecodeStatus::Truncated;
+            if (i + cand_total <= window_len) {
+                cand_ds = DecodeRecord(h, cand_total, candidate_record, cand_consumed);
+            } else {
+                if (abs_pos >
+                    static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+                    return Status::IoError;
+                }
+                candidate_buf.resize(cand_total);
+                std::ifstream rec_in(data_path, std::ios::binary);
+                if (!rec_in.is_open()) {
+                    return Status::IoError;
+                }
+                rec_in.seekg(static_cast<std::streamoff>(abs_pos), std::ios::beg);
+                if (!rec_in) {
+                    return Status::IoError;
+                }
+                rec_in.read(reinterpret_cast<char*>(candidate_buf.data()),
+                            static_cast<std::streamsize>(cand_total));
+                if (rec_in.gcount() != static_cast<std::streamsize>(cand_total) || !rec_in) {
+                    return Status::IoError;
+                }
+                cand_ds =
+                    DecodeRecord(candidate_buf.data(), cand_total, candidate_record, cand_consumed);
+            }
+
+            if (cand_ds == DecodeStatus::Ok &&
+                cand_consumed == cand_total &&
+                IsStructurallyValidRecord(candidate_record)) {
+                out_found_valid = true;
+                return Status::Ok;
+            }
+        }
+
+        const std::size_t keep = std::min(window_len, kOverlap);
+        const std::size_t discard = window_len - keep;
+        if (keep > 0 && discard > 0) {
+            std::memmove(window.data(), window.data() + discard, keep);
+        }
+        window_base_offset += static_cast<std::uint64_t>(discard);
+        window_len = keep;
+    }
+    return Status::Ok;
+}
+
 Status RecoverSingleLog(std::uint32_t file_id,
                         const std::filesystem::path& data_path,
                         bool allow_tail_truncate,
@@ -209,6 +345,14 @@ Status RecoverSingleLog(std::uint32_t file_id,
 
     const std::uint64_t file_size = static_cast<std::uint64_t>(raw_size);
     bool needs_truncate = false;
+    bool needs_tail_check = false;
+    bool check_has_record_end = false;
+    std::uint64_t check_scan_start = 0;
+    std::uint64_t check_record_end = 0;
+
+    std::uint64_t offset = 0;
+    std::uint64_t batch_start_offset = 0;
+    std::vector<PendingBatchOp> pending_batch;
 
     {
         std::ifstream in(data_path, std::ios::binary);
@@ -216,9 +360,6 @@ Status RecoverSingleLog(std::uint32_t file_id,
             return Status::IoError;
         }
 
-        std::uint64_t offset = 0;
-        std::uint64_t batch_start_offset = 0;
-        std::vector<PendingBatchOp> pending_batch;
         std::vector<std::uint8_t> header(kRecordHeaderSize);
         std::vector<std::uint8_t> record_buf;
         Record decoded;
@@ -247,7 +388,9 @@ Status RecoverSingleLog(std::uint32_t file_id,
                 if (!allow_tail_truncate) {
                     return Status::Corruption;
                 }
-                needs_truncate = true;
+                needs_tail_check = true;
+                check_scan_start = offset + 1ULL;
+                check_has_record_end = false;
                 break;
             }
 
@@ -257,7 +400,9 @@ Status RecoverSingleLog(std::uint32_t file_id,
                 if (!allow_tail_truncate) {
                     return Status::Corruption;
                 }
-                needs_truncate = true;
+                needs_tail_check = true;
+                check_scan_start = offset + 1ULL;
+                check_has_record_end = false;
                 break;
             }
 
@@ -281,17 +426,18 @@ Status RecoverSingleLog(std::uint32_t file_id,
                 if (!allow_tail_truncate) {
                     return Status::Corruption;
                 }
-                needs_truncate = true;
+                needs_tail_check = true;
+                check_scan_start = offset + 1ULL;
+                check_has_record_end = true;
+                check_record_end = offset + total_size_u64;
                 break;
             }
 
             if (decoded.flags == RecordFlags::Normal || decoded.flags == RecordFlags::Tombstone) {
                 if (!pending_batch.empty()) {
-                    if (!allow_tail_truncate) {
-                        return Status::Corruption;
-                    }
-                    needs_truncate = true;
-                    break;
+                    // A complete committed record following an uncommitted batch indicates
+                    // mid-log structural corruption rather than a tail crash.
+                    return Status::Corruption;
                 }
                 if (decoded.flags == RecordFlags::Normal) {
                     index[decoded.key] =
@@ -305,7 +451,10 @@ Status RecoverSingleLog(std::uint32_t file_id,
                     if (!allow_tail_truncate) {
                         return Status::Corruption;
                     }
-                    needs_truncate = true;
+                    needs_tail_check = true;
+                    check_scan_start = offset + 1ULL;
+                    check_has_record_end = true;
+                    check_record_end = offset + total_size_u64;
                     break;
                 }
                 if (pending_batch.empty()) {
@@ -326,10 +475,13 @@ Status RecoverSingleLog(std::uint32_t file_id,
                                     static_cast<std::uint64_t>(pending_batch.size()));
                 }
                 if (!commit_valid) {
-                    if (!allow_tail_truncate) {
+                    if (!allow_tail_truncate || pending_batch.empty()) {
                         return Status::Corruption;
                     }
-                    needs_truncate = true;
+                    needs_tail_check = true;
+                    check_scan_start = offset + 1ULL;
+                    check_has_record_end = true;
+                    check_record_end = offset + total_size_u64;
                     break;
                 }
                 for (const PendingBatchOp& op : pending_batch) {
@@ -347,18 +499,34 @@ Status RecoverSingleLog(std::uint32_t file_id,
                 batch_start_offset = offset;
             }
         }
+    }  // Close input stream before tail inspection or resize_file.
 
-        if (!pending_batch.empty()) {
-            if (!allow_tail_truncate) {
-                return Status::Corruption;
-            }
-            pending_batch.clear();
-            offset = batch_start_offset;
-            needs_truncate = true;
+    if (needs_tail_check) {
+        bool found_valid_after = false;
+        const Status scan_status =
+            HasValidRecordAfter(data_path, check_scan_start, file_size, found_valid_after);
+        if (scan_status != Status::Ok) {
+            return scan_status;
         }
+        if (found_valid_after) {
+            return Status::Corruption;
+        }
+        if (check_has_record_end && (file_size - check_record_end) >= kRecordHeaderSize) {
+            return Status::Corruption;
+        }
+        needs_truncate = true;
+    }
 
-        out_valid_offset = offset;
-    }  // Close input stream before resize_file to avoid Windows file locking errors.
+    if (!pending_batch.empty()) {
+        if (!allow_tail_truncate) {
+            return Status::Corruption;
+        }
+        pending_batch.clear();
+        offset = batch_start_offset;
+        needs_truncate = true;
+    }
+
+    out_valid_offset = offset;
 
     if (needs_truncate) {
         std::filesystem::resize_file(data_path, static_cast<std::uintmax_t>(out_valid_offset), ec);
@@ -429,6 +597,7 @@ bool TryRecoverFromHint(std::uint32_t file_id,
     parsed.reserve(buf.size() / (kHintHeaderSize + 8U) + 1U);
 
     std::size_t offset = 0;
+    std::uint64_t expected_data_offset = 0;
     HintRecord hint;
     while (offset < buf.size()) {
         std::size_t consumed = 0;
@@ -441,17 +610,21 @@ bool TryRecoverFromHint(std::uint32_t file_id,
         const std::uint64_t min_record_size =
             static_cast<std::uint64_t>(kRecordHeaderSize) + hint.key.size();
         if (hint.key.empty() ||
+            hint.record_offset != expected_data_offset ||
             hint.record_size < min_record_size ||
-            hint.record_offset > data_file_size ||
-            hint.record_size > data_file_size - hint.record_offset) {
+            hint.record_size > data_file_size - expected_data_offset) {
             return false;
         }
 
-        parsed[hint.key] = IndexEntry{file_id, hint.record_offset, hint.record_size};
+        if (!parsed.emplace(hint.key, IndexEntry{file_id, hint.record_offset, hint.record_size})
+                 .second) {
+            return false;
+        }
+        expected_data_offset += hint.record_size;
         offset += consumed;
     }
 
-    if (parsed.empty() && data_file_size > 0) {
+    if (expected_data_offset != data_file_size || (parsed.empty() && data_file_size > 0)) {
         return false;
     }
 
@@ -459,9 +632,26 @@ bool TryRecoverFromHint(std::uint32_t file_id,
     return true;
 }
 
+std::atomic<detail::TestRemoveFaultHook> g_test_remove_fault_hook{nullptr};
+
+bool RemoveFileChecked(const std::filesystem::path& path) {
+    const detail::TestRemoveFaultHook hook =
+        g_test_remove_fault_hook.load(std::memory_order_acquire);
+    if (hook != nullptr && hook(path)) {
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    return !ec;
+}
+
 }  // namespace
 
 namespace detail {
+
+void SetTestRemoveFaultHook(TestRemoveFaultHook hook) noexcept {
+    g_test_remove_fault_hook.store(hook, std::memory_order_release);
+}
 
 ScopedFile::~ScopedFile() {
     (void)Close();
@@ -766,13 +956,24 @@ Status DB::RotateActiveFile() {
     if (flush_status != Status::Ok) {
         return Status::IoError;
     }
-    if (active_file_.Close() != Status::Ok) {
+
+    const std::uint32_t prev_id = active_file_id_;
+    const std::uint64_t prev_offset = active_write_offset_;
+    const std::uint32_t next_id = prev_id + 1;
+    const std::filesystem::path next_path = DataFilePath(dir_, next_id);
+
+    detail::ScopedFile next_file;
+    if (next_file.Open(next_path, detail::FileOpenMode::CreateTruncate) != Status::Ok) {
         return Status::IoError;
     }
 
-    historical_file_sizes_[active_file_id_] = active_write_offset_;
-    const std::uint32_t next_id = active_file_id_ + 1;
-    return OpenActiveFile(next_id, 0, true);
+    const Status close_status = active_file_.Close();
+    historical_file_sizes_[prev_id] = prev_offset;
+    active_file_ = std::move(next_file);
+    active_file_id_ = next_id;
+    active_file_path_ = next_path;
+    active_write_offset_ = 0;
+    return (close_status == Status::Ok) ? Status::Ok : Status::IoError;
 }
 
 Status DB::WriteBufferToActiveFile(const std::uint8_t* data,
@@ -1085,55 +1286,60 @@ Status DB::Sync() {
     return active_file_.Sync();
 }
 
+Status DB::CleanupPendingOldFiles() {
+    for (auto it = pending_cleanup_file_ids_.begin(); it != pending_cleanup_file_ids_.end();) {
+        const std::uint32_t old_id = *it;
+        if (!RemoveFileChecked(DataFilePath(dir_, old_id)) ||
+            !RemoveFileChecked(HintFilePath(dir_, old_id))) {
+            return Status::IoError;
+        }
+        it = pending_cleanup_file_ids_.erase(it);
+    }
+    return Status::Ok;
+}
+
 Status DB::Compact() {
     std::unique_lock<std::shared_mutex> lock(rw_mutex_);
     if (!active_file_.IsOpen()) {
         return Status::IoError;
     }
 
-    // Step 1: Collect old files to compact/remove and flush+close the active write handle.
-    std::vector<std::uint32_t> old_file_ids;
-    old_file_ids.reserve(historical_file_sizes_.size() + 1);
-    for (const auto& kv : historical_file_sizes_) {
-        old_file_ids.push_back(kv.first);
+    // Step 1: Flush/sync the current active file while keeping it open, and collect old files.
+    const Status pre_flush_status =
+        options_.sync_on_write ? active_file_.Sync() : active_file_.Flush();
+    if (pre_flush_status != Status::Ok) {
+        return Status::IoError;
     }
 
-    if (old_file_ids.empty() && active_write_offset_ == 0) {
-        return Status::Ok;
+    if (historical_file_sizes_.empty() && active_write_offset_ == 0) {
+        if (pending_cleanup_file_ids_.empty()) {
+            return Status::Ok;
+        }
+        return CleanupPendingOldFiles();
+    }
+
+    std::vector<std::uint32_t> old_file_ids;
+    old_file_ids.reserve(historical_file_sizes_.size() + 1);
+    std::uint32_t max_used_id = active_file_id_;
+    for (const auto& kv : historical_file_sizes_) {
+        old_file_ids.push_back(kv.first);
+        max_used_id = std::max(max_used_id, kv.first);
+    }
+    for (const std::uint32_t pending_id : pending_cleanup_file_ids_) {
+        max_used_id = std::max(max_used_id, pending_id);
     }
 
     const std::uint32_t prev_active_id = active_file_id_;
     const std::uint64_t prev_active_offset = active_write_offset_;
     const bool prev_active_non_empty = (prev_active_offset > 0);
-
-    const Status pre_close_status =
-        options_.sync_on_write ? active_file_.Sync() : active_file_.Flush();
-    if (pre_close_status != Status::Ok) {
-        return Status::IoError;
-    }
-    if (active_file_.Close() != Status::Ok) {
-        return Status::IoError;
-    }
-
-    if (prev_active_non_empty) {
-        historical_file_sizes_[prev_active_id] = prev_active_offset;
-    }
     old_file_ids.push_back(prev_active_id);
     std::sort(old_file_ids.begin(), old_file_ids.end());
 
-    auto restore_active_on_abort = [&]() {
-        if (prev_active_non_empty) {
-            historical_file_sizes_.erase(prev_active_id);
-        }
-        OpenActiveFile(prev_active_id, prev_active_offset, false);
-    };
-
-    if (prev_active_id == std::numeric_limits<std::uint32_t>::max()) {
-        restore_active_on_abort();
+    if (max_used_id == std::numeric_limits<std::uint32_t>::max()) {
         return Status::IoError;
     }
 
-    // Step 2: Copy all live records into rotated *.data.tmp files starting after prev_active_id.
+    // Step 2: Copy all live records into *.data.tmp and *.hint.tmp while keeping active_file_ open.
     std::vector<CompactCandidate> candidates;
     candidates.reserve(index_.size());
     for (const auto& kv : index_) {
@@ -1148,7 +1354,7 @@ Status DB::Compact() {
                   return a.entry.offset < b.entry.offset;
               });
 
-    std::uint32_t next_file_id = prev_active_id + 1;
+    std::uint32_t next_file_id = max_used_id + 1;
     std::vector<std::uint32_t> compact_file_ids;
     std::unordered_map<std::uint32_t, std::uint64_t> new_file_sizes;
     std::unordered_map<std::string, IndexEntry> new_index;
@@ -1193,12 +1399,11 @@ Status DB::Compact() {
         return Status::Ok;
     };
 
-    auto abort_compaction = [&]() {
+    auto abort_before_publish = [&]() {
         (void)source_read_file.Close();
         (void)tmp_out.Close();
         (void)hint_tmp_out.Close();
         CleanupTempFiles(dir_, compact_file_ids);
-        restore_active_on_abort();
     };
 
     auto open_next_tmp = [&]() -> Status {
@@ -1229,7 +1434,7 @@ Status DB::Compact() {
     for (const CompactCandidate& item : candidates) {
         const Status bounds_status = ValidateIndexEntry(item.entry);
         if (bounds_status != Status::Ok) {
-            abort_compaction();
+            abort_before_publish();
             return bounds_status;
         }
 
@@ -1237,7 +1442,7 @@ Status DB::Compact() {
             (void)source_read_file.Close();
             if (source_read_file.Open(DataFilePath(dir_, item.entry.file_id),
                                       detail::FileOpenMode::ReadOnly) != Status::Ok) {
-                abort_compaction();
+                abort_before_publish();
                 return Status::IoError;
             }
             source_read_file_id = item.entry.file_id;
@@ -1246,7 +1451,7 @@ Status DB::Compact() {
         const Status read_status = ReadAndVerifyWithHandle(
             source_read_file, item.entry, item.key, &decoded_record, &raw_bytes);
         if (read_status != Status::Ok) {
-            abort_compaction();
+            abort_before_publish();
             return read_status;
         }
 
@@ -1262,13 +1467,13 @@ Status DB::Compact() {
                                    current_tmp_offset > options_.max_file_size - rec_size));
         if (need_rotate) {
             if (close_current_tmp() != Status::Ok || open_next_tmp() != Status::Ok) {
-                abort_compaction();
+                abort_before_publish();
                 return Status::IoError;
             }
         }
 
         if (tmp_out.WriteExact(raw_bytes.data(), raw_bytes.size()) != Status::Ok) {
-            abort_compaction();
+            abort_before_publish();
             return Status::IoError;
         }
 
@@ -1276,7 +1481,7 @@ Status DB::Compact() {
             current_tmp_offset, static_cast<std::uint32_t>(raw_bytes.size()), item.key};
         const std::vector<std::uint8_t> hint_bytes = EncodeHintRecord(hint);
         if (hint_tmp_out.WriteExact(hint_bytes.data(), hint_bytes.size()) != Status::Ok) {
-            abort_compaction();
+            abort_before_publish();
             return Status::IoError;
         }
 
@@ -1288,54 +1493,105 @@ Status DB::Compact() {
     (void)source_read_file.Close();
 
     if (close_current_tmp() != Status::Ok) {
-        abort_compaction();
+        abort_before_publish();
         return Status::IoError;
     }
 
-    // Step 3: Rename all *.data.tmp and *.hint.tmp files to formal *.data and *.hint files.
+    // Step 3: Allocate and open the next active file (ID > all compacted outputs) BEFORE
+    // publishing any segment so a partial publish failure never directs new writes to lower IDs.
+    const std::uint32_t last_output_or_existing_id =
+        compact_file_ids.empty() ? max_used_id : compact_file_ids.back();
+    if (last_output_or_existing_id == std::numeric_limits<std::uint32_t>::max()) {
+        CleanupTempFiles(dir_, compact_file_ids);
+        return Status::IoError;
+    }
+    const std::uint32_t next_active_id = last_output_or_existing_id + 1;
+    const std::filesystem::path next_active_path = DataFilePath(dir_, next_active_id);
+
+    detail::ScopedFile next_active_file;
+    if (next_active_file.Open(next_active_path, detail::FileOpenMode::CreateTruncate) !=
+        Status::Ok) {
+        CleanupTempFiles(dir_, compact_file_ids);
+        return Status::IoError;
+    }
+
+    auto switch_to_next_active = [&]() {
+        (void)active_file_.Close();
+        active_file_ = std::move(next_active_file);
+        active_file_id_ = next_active_id;
+        active_file_path_ = next_active_path;
+        active_write_offset_ = 0;
+    };
+
+    // Step 4: Publish *.data.tmp -> *.data and *.hint.tmp -> *.hint, tracking published segments.
+    std::vector<std::uint32_t> published_ids;
+    published_ids.reserve(compact_file_ids.size());
+    bool publish_failed = false;
+
     for (std::size_t i = 0; i < compact_file_ids.size(); ++i) {
         const std::uint32_t cid = compact_file_ids[i];
         std::error_code ec;
         std::filesystem::rename(TempDataFilePath(dir_, cid), DataFilePath(dir_, cid), ec);
-        if (!ec) {
-            std::filesystem::rename(TempHintFilePath(dir_, cid), HintFilePath(dir_, cid), ec);
-        }
         if (ec) {
+            publish_failed = true;
+        } else {
+            published_ids.push_back(cid);
+            std::filesystem::rename(TempHintFilePath(dir_, cid), HintFilePath(dir_, cid), ec);
+            if (ec) {
+                publish_failed = true;
+            }
+        }
+        if (publish_failed) {
             for (std::size_t j = i; j < compact_file_ids.size(); ++j) {
                 std::error_code rm_ec;
                 std::filesystem::remove(TempDataFilePath(dir_, compact_file_ids[j]), rm_ec);
                 std::filesystem::remove(TempHintFilePath(dir_, compact_file_ids[j]), rm_ec);
             }
-            restore_active_on_abort();
-            return Status::IoError;
+            break;
         }
     }
 
-    // Step 4: Switch index/metadata and delete old *.data and *.hint files in ascending file_id
-    // order to prevent tombstone resurrection.
-    index_ = std::move(new_index);
-    historical_file_sizes_ = std::move(new_file_sizes);
-
-    for (const std::uint32_t old_id : old_file_ids) {
-        std::error_code ec;
-        std::filesystem::remove(DataFilePath(dir_, old_id), ec);
-        if (ec) {
+    if (publish_failed) {
+        if (!published_ids.empty()) {
+            // Preserve old index_ and old data files, queue published segments for later cleanup,
+            // and move future writes onto the higher-numbered active file.
+            if (prev_active_non_empty) {
+                historical_file_sizes_[prev_active_id] = prev_active_offset;
+            } else {
+                pending_cleanup_file_ids_.insert(prev_active_id);
+            }
+            pending_cleanup_file_ids_.insert(published_ids.begin(), published_ids.end());
+            switch_to_next_active();
             return Status::IoError;
         }
-        std::filesystem::remove(HintFilePath(dir_, old_id), ec);
-        if (ec) {
-            return Status::IoError;
-        }
-    }
 
-    // Step 5: Allocate a fresh empty active file after the last compacted file ID.
-    const std::uint32_t last_compact_id =
-        compact_file_ids.empty() ? prev_active_id : compact_file_ids.back();
-    if (last_compact_id == std::numeric_limits<std::uint32_t>::max()) {
+        // No compacted segment went live; try removing the unused empty next active file and
+        // keeping prev_active_id open, or fall back to switching if removal fails.
+        (void)next_active_file.Close();
+        std::error_code rm_ec;
+        std::filesystem::remove(next_active_path, rm_ec);
+        if (rm_ec) {
+            if (next_active_file.Open(next_active_path, detail::FileOpenMode::CreateTruncate) ==
+                Status::Ok) {
+                if (prev_active_non_empty) {
+                    historical_file_sizes_[prev_active_id] = prev_active_offset;
+                } else {
+                    pending_cleanup_file_ids_.insert(prev_active_id);
+                }
+                switch_to_next_active();
+            }
+        }
         return Status::IoError;
     }
 
-    return OpenActiveFile(last_compact_id + 1, 0, true);
+    // Step 5: Switch index, metadata, and active handle BEFORE deleting old files so reads and
+    // writes remain available even if cleanup fails.
+    index_ = std::move(new_index);
+    historical_file_sizes_ = std::move(new_file_sizes);
+    switch_to_next_active();
+
+    pending_cleanup_file_ids_.insert(old_file_ids.begin(), old_file_ids.end());
+    return CleanupPendingOldFiles();
 }
 
 void DB::Close() {
@@ -1349,6 +1605,7 @@ void DB::Close() {
     }
     index_.clear();
     historical_file_sizes_.clear();
+    pending_cleanup_file_ids_.clear();
     active_write_offset_ = 0;
 }
 

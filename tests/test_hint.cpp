@@ -541,6 +541,108 @@ void TestMissingHintFallsBackToDataScan() {
     }
 }
 
+void TestHintTruncatedAtEntryBoundaryFallsBackToDataScan() {
+    // Subcase 1: truncate .hint cleanly right after the first complete hint entry.
+    {
+        TempDir temp;
+        const std::filesystem::path& db_dir = temp.Path();
+
+        bitcask::Options opts;
+        opts.max_file_size = 1024 * 1024;
+        {
+            std::unique_ptr<bitcask::DB> db;
+            EXPECT_EQ(bitcask::DB::Open(db_dir, opts, db), bitcask::Status::Ok);
+            EXPECT_EQ(db->Put("alpha", "val_alpha"), bitcask::Status::Ok);
+            EXPECT_EQ(db->Put("beta", "val_beta"), bitcask::Status::Ok);
+            EXPECT_EQ(db->Put("gamma", "val_gamma"), bitcask::Status::Ok);
+            EXPECT_EQ(db->Compact(), bitcask::Status::Ok);
+            db->Close();
+        }
+
+        const auto hint_files = ListFilesWithSuffix(db_dir, ".hint");
+        EXPECT_EQ(hint_files.size(), std::size_t{1});
+        const std::filesystem::path hint_path = hint_files.front();
+
+        std::vector<std::uint8_t> hint_bytes;
+        {
+            std::ifstream in(hint_path, std::ios::binary);
+            EXPECT_TRUE(in.is_open());
+            hint_bytes.assign(std::istreambuf_iterator<char>(in),
+                              std::istreambuf_iterator<char>());
+        }
+
+        bitcask::HintRecord first_hint;
+        std::size_t first_len = 0;
+        EXPECT_EQ(bitcask::DecodeHintRecord(
+                      hint_bytes.data(), hint_bytes.size(), first_hint, first_len),
+                  bitcask::DecodeStatus::Ok);
+        EXPECT_TRUE(first_len > 0U && first_len < hint_bytes.size());
+
+        std::error_code ec;
+        std::filesystem::resize_file(hint_path, first_len, ec);
+        EXPECT_TRUE(!ec);
+
+        std::unique_ptr<bitcask::DB> db;
+        EXPECT_EQ(bitcask::DB::Open(db_dir, opts, db), bitcask::Status::Ok);
+        std::string val;
+        EXPECT_EQ(db->Get("alpha", val), bitcask::Status::Ok);
+        EXPECT_EQ(val, "val_alpha");
+        EXPECT_EQ(db->Get("beta", val), bitcask::Status::Ok);
+        EXPECT_EQ(val, "val_beta");
+        EXPECT_EQ(db->Get("gamma", val), bitcask::Status::Ok);
+        EXPECT_EQ(val, "val_gamma");
+        db->Close();
+    }
+
+    // Subcase 2: single valid hint entry that does not start at offset 0 / leaves a gap.
+    {
+        TempDir temp;
+        const std::filesystem::path& db_dir = temp.Path();
+
+        bitcask::Options opts;
+        opts.max_file_size = 1024 * 1024;
+        {
+            std::unique_ptr<bitcask::DB> db;
+            EXPECT_EQ(bitcask::DB::Open(db_dir, opts, db), bitcask::Status::Ok);
+            EXPECT_EQ(db->Put("k1", "value_1"), bitcask::Status::Ok);
+            EXPECT_EQ(db->Put("k2", "value_2"), bitcask::Status::Ok);
+            EXPECT_EQ(db->Compact(), bitcask::Status::Ok);
+            db->Close();
+        }
+
+        const auto data_files = ListFilesWithSuffix(db_dir, ".data");
+        const auto hint_files = ListFilesWithSuffix(db_dir, ".hint");
+        EXPECT_EQ(data_files.size(), std::size_t{2});
+        EXPECT_EQ(hint_files.size(), std::size_t{1});
+
+        const std::uint64_t rec1_size = static_cast<std::uint64_t>(bitcask::kRecordHeaderSize + 2U + 7U);
+        const std::uint64_t data_size =
+            static_cast<std::uint64_t>(std::filesystem::file_size(data_files.front()));
+        EXPECT_TRUE(data_size > rec1_size);
+
+        // Only encode the second record (starts at rec1_size != 0).
+        const std::vector<std::uint8_t> gapped = bitcask::EncodeHintRecord(
+            bitcask::HintRecord{rec1_size, static_cast<std::uint32_t>(data_size - rec1_size), "k2"});
+        {
+            std::ofstream out(hint_files.front(), std::ios::binary | std::ios::trunc);
+            EXPECT_TRUE(out.is_open());
+            out.write(reinterpret_cast<const char*>(gapped.data()),
+                      static_cast<std::streamsize>(gapped.size()));
+            out.flush();
+            EXPECT_TRUE(static_cast<bool>(out));
+        }
+
+        std::unique_ptr<bitcask::DB> db;
+        EXPECT_EQ(bitcask::DB::Open(db_dir, opts, db), bitcask::Status::Ok);
+        std::string val;
+        EXPECT_EQ(db->Get("k1", val), bitcask::Status::Ok);
+        EXPECT_EQ(val, "value_1");
+        EXPECT_EQ(db->Get("k2", val), bitcask::Status::Ok);
+        EXPECT_EQ(val, "value_2");
+        db->Close();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -550,6 +652,7 @@ int main() {
     TestOpenActuallyUsesHintSkippingDataValueScan();
     TestHintCorruptionFallsBackToDataScan();
     TestMissingHintFallsBackToDataScan();
+    TestHintTruncatedAtEntryBoundaryFallsBackToDataScan();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed.\n";

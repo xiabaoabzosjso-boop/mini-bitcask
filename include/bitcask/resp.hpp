@@ -11,11 +11,23 @@ namespace bitcask {
 /// Maximum number of arguments accepted in a single RESP2 array command.
 inline constexpr std::size_t kMaxRespArrayLength = 16384;
 
+/// Maximum digit count accepted in a RESP2 array or bulk length header line.
+inline constexpr std::size_t kMaxRespHeaderDigits = 32;
+
+/// Maximum byte length of one RESP2 size header line (*<digits>\r\n or $<digits>\r\n).
+inline constexpr std::size_t kMaxRespSizeLineBytes = 1U + kMaxRespHeaderDigits + 2U;
+
 /// Maximum byte length accepted for a single RESP2 bulk string argument (64 MiB).
 inline constexpr std::size_t kMaxRespBulkLength = 64ULL * 1024ULL * 1024ULL;
 
 /// Maximum total payload bytes accumulated across arguments in one RESP2 command (128 MiB).
 inline constexpr std::size_t kMaxRespCommandBytes = 128ULL * 1024ULL * 1024ULL;
+
+/// Maximum wire byte length of a single valid RESP2 command frame derived from parser limits.
+inline constexpr std::size_t kMaxRespFrameBytes =
+    kMaxRespSizeLineBytes +
+    kMaxRespArrayLength * (kMaxRespSizeLineBytes + 2U) +
+    kMaxRespCommandBytes;
 
 enum class RespParseStatus : std::uint8_t {
     Ok,

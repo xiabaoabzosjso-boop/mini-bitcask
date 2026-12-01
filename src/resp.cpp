@@ -7,8 +7,6 @@
 namespace bitcask {
 namespace {
 
-inline constexpr std::size_t kMaxRespHeaderDigits = 32;
-
 RespParseStatus ParseSizeLine(const std::string& buffer,
                               std::size_t& pos,
                               char expected_prefix,
@@ -93,12 +91,9 @@ RespParseStatus ParseRespCommand(const std::string& buffer,
         return RespParseStatus::Error;
     }
 
-    std::vector<std::string> parsed_args;
-    // Cap pre-allocation by remaining bytes (minimum 6 bytes per "$0\r\n\r\n" element)
-    // so an incomplete header like "*10000\r\n" cannot force large upfront allocation.
-    const std::size_t min_possible_args = (buffer.size() - pos) / 6U + 1U;
-    parsed_args.reserve(std::min(argc, min_possible_args));
-
+    // Pass 1: Validate full frame bounds and syntax with zero allocations so
+    // incomplete large frames do not repeatedly allocate and copy partial arguments.
+    const std::size_t args_start_pos = pos;
     std::size_t total_payload_bytes = 0;
     for (std::size_t i = 0; i < argc; ++i) {
         std::size_t bulk_len = 0;
@@ -123,8 +118,18 @@ RespParseStatus ParseRespCommand(const std::string& buffer,
             return RespParseStatus::Error;
         }
 
-        parsed_args.emplace_back(buffer.data() + pos, bulk_len);
         pos += bulk_len + 2U;
+    }
+
+    // Pass 2: Extract validated arguments into out_args in one pass.
+    std::vector<std::string> parsed_args;
+    parsed_args.reserve(argc);
+    std::size_t extract_pos = args_start_pos;
+    for (std::size_t i = 0; i < argc; ++i) {
+        std::size_t bulk_len = 0;
+        (void)ParseSizeLine(buffer, extract_pos, '$', kMaxRespBulkLength, bulk_len);
+        parsed_args.emplace_back(buffer.data() + extract_pos, bulk_len);
+        extract_pos += bulk_len + 2U;
     }
 
     out_args = std::move(parsed_args);
