@@ -12,6 +12,7 @@ add_library(bitcask_core STATIC
     src/crc32.cpp
     src/record.cpp
     src/db.cpp
+    src/resp.cpp
 )
 
 target_include_directories(bitcask_core
@@ -39,6 +40,25 @@ if(MSVC)
     target_compile_options(bitcask_cli PRIVATE /W4)
 else()
     target_compile_options(bitcask_cli PRIVATE -Wall -Wextra)
+endif()
+
+add_executable(bitcask_server
+    src/server.cpp
+    src/server_main.cpp
+)
+
+target_link_libraries(bitcask_server PRIVATE bitcask_core)
+
+if(WIN32)
+    target_link_libraries(bitcask_server PRIVATE ws2_32)
+else()
+    target_link_libraries(bitcask_server PRIVATE Threads::Threads)
+endif()
+
+if(MSVC)
+    target_compile_options(bitcask_server PRIVATE /W4)
+else()
+    target_compile_options(bitcask_server PRIVATE -Wall -Wextra)
 endif()
 
 enable_testing()
@@ -126,3 +146,17 @@ else()
 endif()
 
 add_test(NAME test_batch COMMAND test_batch)
+
+add_executable(test_resp
+    tests/test_resp.cpp
+)
+
+target_link_libraries(test_resp PRIVATE bitcask_core)
+
+if(MSVC)
+    target_compile_options(test_resp PRIVATE /W4)
+else()
+    target_compile_options(test_resp PRIVATE -Wall -Wextra)
+endif()
+
+add_test(NAME test_resp COMMAND test_resp)

@@ -48,6 +48,7 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           python scripts/test_recovery.py --cli build/Release/bitcask_cli.exe
+          python scripts/test_server.py --server build/Release/bitcask_server.exe
           python scripts/bench_and_compact.py --cli build/Release/bitcask_cli.exe
           python scripts/bench_recovery.py --cli build/Release/bitcask_cli.exe
 
@@ -55,5 +56,6 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           python3 scripts/test_recovery.py --cli ./build/bitcask_cli
+          python3 scripts/test_server.py --server ./build/bitcask_server
           python3 scripts/bench_and_compact.py --cli ./build/bitcask_cli
           python3 scripts/bench_recovery.py --cli ./build/bitcask_cli

@@ -2,11 +2,12 @@
 
 [![CI](https://github.com/xiabaoabzosjso-boop/mini-bitcask/actions/workflows/ci.yml/badge.svg)](https://github.com/xiabaoabzosjso-boop/mini-bitcask/actions/workflows/ci.yml)
 
-基于 C++17 标准库实现的轻量级持久化键值存储引擎（零第三方依赖），参照 Bitcask 日志追加式存储模型设计，支持原子批量写入（`WriteBatch`）与崩溃自动回滚、线程安全的并发读写控制、OS 级持久性落盘、数据完整性校验、崩溃尾部截断恢复、多文件切分、安全 Compaction 以及 Hint 索引加速启动。
+基于 C++17 标准库实现的轻量级持久化键值存储引擎（零第三方依赖），参照 Bitcask 日志追加式存储模型设计，支持跨平台 TCP / RESP2 网络服务端（`bitcask_server`）、原子批量写入（`WriteBatch`）与崩溃自动回滚、线程安全的并发读写控制、OS 级持久性落盘、数据完整性校验、崩溃尾部截断恢复、多文件切分、安全 Compaction 以及 Hint 索引加速启动。
 
 ## 核心特性
 
-- **零第三方依赖**：纯 C++17 标准库实现，提供 `bitcask_core` 静态库与 `bitcask_cli` 命令行工具，配套 Python 3 标准库测试与基准脚本。
+- **零第三方依赖**：纯 C++17 标准库与系统 Socket API 实现，提供 `bitcask_core` 静态库、`bitcask_cli` 命令行工具与 `bitcask_server` 网络服务端，配套 Python 3 标准库测试与基准脚本。
+- **跨平台 TCP / RESP2 网络服务端（v3.0）**：基于原生 Winsock2（Windows）与 POSIX Socket（Linux）构建多线程并发服务端，支持多客户端并发连接、流式 RESP2 协议解析（二进制安全处理 `\0`/`\r\n`、TCP 半包拼接与粘包流水线切分、防超大长度恶意分配）、`--port 0` 动态端口分配以及 `SHUTDOWN` 优雅停机；兼容 `PING` / `SET` / `GET` / `DEL` / `MSET`（复用 `WriteBatch` 原子提交）/ `COMPACT` / `QUIT` / `SHUTDOWN`。
 - **原子批量写入与组提交（v2.1）**：提供 `WriteBatch`（`Put`/`Del`/`Clear`/`Size`/`Empty`）与 `DB::Write(batch)`；整批不跨文件切分，以 `BatchPut`（`0x02`）/ `BatchDel`（`0x03`）连续拼接并在末尾附加 `BatchCommit`（`0x04`，4B 小端序操作总数）一次性写入刷盘；若 `--sync` 开启则整批仅执行一次 `_commit`/`fsync` 组提交（Group Commit）；重启未见到合法 `BatchCommit` 时自动整批丢弃并截断活跃文件回批次起点。
 - **多线程并发安全（v2.0）**：基于 C++17 `std::shared_mutex` 实现多读单写并发控制；`Get` 持有共享锁（`std::shared_lock`）并使用栈上局部只读文件句柄定位读取（并发读互不阻塞且无共享流位置竞争），`Put`/`Del`/`Write`/`Compact`/`Sync`/`Close` 持有独占锁（`std::unique_lock`）串行执行并确保 `Compact` 无法在并发读期间删除旧文件。
 - **OS 级持久性落盘（v2.0）**：活跃日志文件采用 RAII 封装的二进制 `FILE*` 句柄（Windows 使用 `_wfsopen(..., _SH_DENYNO)` 放开共享读），支持 `Options::sync_on_write` 与显式 `DB::Sync()`（Windows 调用 `_commit(_fileno(fp))`，POSIX 调用 `fsync(fileno(fp))`）。
@@ -54,11 +55,16 @@
 ├── include/bitcask/
 │   ├── crc32.hpp         # IEEE 802.3 CRC32 接口
 │   ├── record.hpp        # Data 与 Hint 记录小端序编解码接口
-│   └── db.hpp            # DB 存储引擎公开 API
+│   ├── db.hpp            # DB 存储引擎公开 API
+│   ├── resp.hpp          # RESP2 协议流式解析与编码接口
+│   └── server.hpp        # 跨平台 TCP / RESP2 服务端接口
 ├── src/
 │   ├── crc32.cpp
 │   ├── record.cpp
 │   ├── db.cpp
+│   ├── resp.cpp          # RESP2 协议编解码实现
+│   ├── server.cpp        # 跨平台 Socket 与多线程命令调度实现
+│   ├── server_main.cpp   # bitcask_server 服务端入口
 │   └── main.cpp          # CLI 与 batch 交互模式入口
 ├── tests/
 │   ├── test_record.cpp      # 编解码、CRC32 与边界防护单测
@@ -66,9 +72,11 @@
 │   ├── test_compaction.cpp  # 多文件轮转、压缩回收与损坏边界单测
 │   ├── test_hint.cpp        # Hint 编解码、加速恢复与损坏/缺失回退单测
 │   ├── test_concurrency.cpp # 多读多写混合压测、OS 级落盘与 Close 防护单测
-│   └── test_batch.cpp       # WriteBatch 原子提交、参数拒绝、崩溃回滚与压缩单测
+│   ├── test_batch.cpp       # WriteBatch 原子提交、参数拒绝、崩溃回滚与压缩单测
+│   └── test_resp.cpp        # RESP2 二进制安全、半包、粘包与边界防护单测
 └── scripts/
     ├── test_recovery.py      # CLI 跨进程持久化与崩溃尾部截断黑盒测试
+    ├── test_server.py        # TCP / RESP2 服务端半包粘包、并发与重启持久化测试
     ├── bench_and_compact.py  # 读写吞吐、Compaction 回收与 --sync 开关对比压测
     └── bench_recovery.py     # 有/无 Hint 冷启动恢复耗时对比脚本
 ```
@@ -99,9 +107,29 @@ ctest --test-dir build --output-on-failure
 
 ```powershell
 python scripts/test_recovery.py --cli build/Release/bitcask_cli.exe
+python scripts/test_server.py --server build/Release/bitcask_server.exe
 python scripts/bench_and_compact.py --cli build/Release/bitcask_cli.exe
 python scripts/bench_recovery.py --cli build/Release/bitcask_cli.exe
 ```
+
+### 服务端用法与 RESP2 命令（v3.0）
+
+```powershell
+# 启动网络服务端（默认监听 127.0.0.1:6379，支持 --port 0 动态分配空闲端口）
+.\build\Release\bitcask_server.exe .\mydb --host 127.0.0.1 --port 6379 --max-file-size 4194304 --sync
+# 监听就绪后会在 stdout 立即输出并刷新：LISTENING 127.0.0.1:<actual_port>
+```
+
+| 命令（大小写不敏感） | 说明 | 返回值 |
+| :--- | :--- | :--- |
+| `PING [msg]` | 连通性检测 | 无参 `+PONG\r\n`，有参 Bulk String `<msg>` |
+| `SET <key> <value>` | 写入/覆盖键值（支持二进制值） | `+OK\r\n`（空键返回 `-ERR ...`） |
+| `GET <key>` | 查询键值 | 命中返回 Bulk String，未命中返回 `$-1\r\n` |
+| `DEL <key>` | 删除键 | 成功 `:1\r\n`，不存在 `:0\r\n` |
+| `MSET <k1> <v1> [<k2> <v2> ...]` | 复用 `WriteBatch` 原子批量写入 | `+OK\r\n`（参数非法返回 `-ERR ...`） |
+| `COMPACT` | 触发全量日志压缩与 Hint 生成 | `+OK\r\n` |
+| `QUIT` | 关闭当前客户端连接 | `+OK\r\n` 后断开 |
+| `SHUTDOWN` | 停止接收新连接、等待工作线程退出并安全关闭 DB | `+OK\r\n` 后进程以退出码 `0` 退出 |
 
 ### CLI 用法示例
 
