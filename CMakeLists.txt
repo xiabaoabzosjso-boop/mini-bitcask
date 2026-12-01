@@ -112,3 +112,17 @@ else()
 endif()
 
 add_test(NAME test_concurrency COMMAND test_concurrency)
+
+add_executable(test_batch
+    tests/test_batch.cpp
+)
+
+target_link_libraries(test_batch PRIVATE bitcask_core)
+
+if(MSVC)
+    target_compile_options(test_batch PRIVATE /W4)
+else()
+    target_compile_options(test_batch PRIVATE -Wall -Wextra)
+endif()
+
+add_test(NAME test_batch COMMAND test_batch)

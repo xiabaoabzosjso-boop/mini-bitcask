@@ -119,6 +119,41 @@ def run_sync_write_bench(
     return elapsed, ops_per_sec
 
 
+def run_sync_group_commit_bench(
+    cli_path: Path, db_dir: Path, max_file_size: int, num_writes: int, batch_size: int
+) -> tuple[float, float]:
+    assert_true(
+        batch_size > 0 and num_writes % batch_size == 0,
+        f"num_writes ({num_writes}) must be divisible by batch_size ({batch_size})",
+    )
+    expected_vals: list[tuple[str, str]] = []
+    with BatchSession(cli_path, db_dir, max_file_size, sync=True) as session:
+        t0 = time.perf_counter()
+        for start in range(0, num_writes, batch_size):
+            resp = session.send("begin")
+            assert_true(resp == "OK", f"group bench begin failed: {resp!r}")
+            for i in range(start, start + batch_size):
+                key = f"grp_cmp_{i:04d}"
+                val = f"grp_val_{i:04d}_" + ("g" * 48)
+                resp = session.send(f"put {key} {val}")
+                assert_true(resp == "OK", f"group bench put failed for {key}: {resp!r}")
+                expected_vals.append((key, val))
+            resp = session.send("commit")
+            assert_true(resp == "OK", f"group bench commit failed: {resp!r}")
+        elapsed = time.perf_counter() - t0
+
+    with BatchSession(cli_path, db_dir, max_file_size, sync=False) as verify_session:
+        for key, val in expected_vals:
+            resp = verify_session.send(f"get {key}")
+            assert_true(
+                resp == val,
+                f"group bench verify mismatch for {key}: expected {val!r}, got {resp!r}",
+            )
+
+    ops_per_sec = num_writes / elapsed if elapsed > 0 else 0.0
+    return elapsed, ops_per_sec
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Benchmark bitcask_cli batch mode and verify compaction space reclamation."
@@ -225,20 +260,28 @@ def main() -> int:
             read_ops = len(verify_keys)
             read_ops_per_sec = read_ops / read_elapsed if read_elapsed > 0 else 0.0
 
-        # Phase 3: Small-scale --sync OFF vs --sync ON write throughput comparison.
+        # Phase 3: Small-scale --sync OFF vs --sync ON (single put vs group commit) comparison.
         sync_num_writes = 200
+        group_batch_size = 20
         sync_off_dir = Path(tmp) / "sync_off_db"
         sync_on_dir = Path(tmp) / "sync_on_db"
+        sync_group_dir = Path(tmp) / "sync_group_db"
         sync_off_elapsed, sync_off_ops = run_sync_write_bench(
             cli_path, sync_off_dir, max_file_size, sync_num_writes, sync=False
         )
         sync_on_elapsed, sync_on_ops = run_sync_write_bench(
             cli_path, sync_on_dir, max_file_size, sync_num_writes, sync=True
         )
+        group_elapsed, group_ops = run_sync_group_commit_bench(
+            cli_path, sync_group_dir, max_file_size, sync_num_writes, group_batch_size
+        )
 
     sync_off_ms_per_op = (sync_off_elapsed * 1000.0) / sync_num_writes
     sync_on_ms_per_op = (sync_on_elapsed * 1000.0) / sync_num_writes
+    group_ms_per_op = (group_elapsed * 1000.0) / sync_num_writes
     sync_slowdown = sync_off_ops / sync_on_ops if sync_on_ops > 0 else 0.0
+    group_speedup = group_ops / sync_on_ops if sync_on_ops > 0 else 0.0
+    num_batches = sync_num_writes // group_batch_size
 
     print("=== Mini-Bitcask Benchmark & Compaction Summary ===")
     print(f"CLI executable          : {cli_path}")
@@ -251,16 +294,21 @@ def main() -> int:
     print(f"Space reclaimed         : {reclaimed_bytes:,} bytes ({reclaimed_pct:.2f}%)")
     print(f"Restart read check      : {len(expected)} live + {len(deleted_keys)} deleted = {read_ops} ops")
     print(f"Read time / throughput  : {read_elapsed:.4f} s | {read_ops_per_sec:,.1f} ops/sec")
-    print(f"--- Sync-on-Write Comparison ({sync_num_writes} puts) ---")
+    print(f"--- Sync-on-Write & Group Commit Comparison ({sync_num_writes} puts) ---")
     print(
         f"--sync OFF (fflush)     : {sync_off_elapsed:.4f} s | "
         f"{sync_off_ops:,.1f} ops/sec ({sync_off_ms_per_op:.3f} ms/op)"
     )
     print(
-        f"--sync ON  (OS sync)    : {sync_on_elapsed:.4f} s | "
+        f"--sync ON  (single put) : {sync_on_elapsed:.4f} s | "
         f"{sync_on_ops:,.1f} ops/sec ({sync_on_ms_per_op:.3f} ms/op)"
     )
-    print(f"Sync overhead ratio     : {sync_slowdown:.2f}x slower with --sync ON")
+    print(
+        f"--sync ON  (group x{group_batch_size})  : {group_elapsed:.4f} s | "
+        f"{group_ops:,.1f} ops/sec ({group_ms_per_op:.3f} ms/op, {num_batches} commits)"
+    )
+    print(f"Sync overhead ratio     : {sync_slowdown:.2f}x slower with --sync ON (single put)")
+    print(f"Group commit speedup    : {group_speedup:.2f}x faster vs single-put --sync ON")
     print("All benchmark and compaction assertions passed.")
     return 0
 

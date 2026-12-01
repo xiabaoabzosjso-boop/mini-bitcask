@@ -17,6 +17,9 @@ inline constexpr std::size_t kHintHeaderSize = 20;
 enum class RecordFlags : std::uint8_t {
     Normal = 0x00,
     Tombstone = 0x01,
+    BatchPut = 0x02,
+    BatchDel = 0x03,
+    BatchCommit = 0x04,
 };
 
 enum class DecodeStatus : std::uint8_t {

@@ -53,6 +53,15 @@ bool TryParseFlags(std::uint8_t raw_flags, RecordFlags& out_flags) {
         case static_cast<std::uint8_t>(RecordFlags::Tombstone):
             out_flags = RecordFlags::Tombstone;
             return true;
+        case static_cast<std::uint8_t>(RecordFlags::BatchPut):
+            out_flags = RecordFlags::BatchPut;
+            return true;
+        case static_cast<std::uint8_t>(RecordFlags::BatchDel):
+            out_flags = RecordFlags::BatchDel;
+            return true;
+        case static_cast<std::uint8_t>(RecordFlags::BatchCommit):
+            out_flags = RecordFlags::BatchCommit;
+            return true;
         default:
             return false;
     }

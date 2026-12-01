@@ -44,6 +44,20 @@ struct CompactCandidate {
     IndexEntry entry;
 };
 
+struct PendingBatchOp {
+    RecordFlags flags = RecordFlags::BatchPut;
+    std::string key;
+    std::uint64_t offset = 0;
+    std::uint32_t size = 0;
+};
+
+void WriteUint32LE(std::uint8_t* dst, std::uint32_t value) {
+    dst[0] = static_cast<std::uint8_t>(value & 0xFFU);
+    dst[1] = static_cast<std::uint8_t>((value >> 8U) & 0xFFU);
+    dst[2] = static_cast<std::uint8_t>((value >> 16U) & 0xFFU);
+    dst[3] = static_cast<std::uint8_t>((value >> 24U) & 0xFFU);
+}
+
 std::uint32_t ReadUint32LE(const std::uint8_t* src) {
     return static_cast<std::uint32_t>(src[0]) |
            (static_cast<std::uint32_t>(src[1]) << 8U) |
@@ -203,6 +217,8 @@ Status RecoverSingleLog(std::uint32_t file_id,
         }
 
         std::uint64_t offset = 0;
+        std::uint64_t batch_start_offset = 0;
+        std::vector<PendingBatchOp> pending_batch;
         std::vector<std::uint8_t> header(kRecordHeaderSize);
         std::vector<std::uint8_t> record_buf;
         Record decoded;
@@ -269,14 +285,76 @@ Status RecoverSingleLog(std::uint32_t file_id,
                 break;
             }
 
-            if (decoded.flags == RecordFlags::Normal) {
-                index[decoded.key] =
-                    IndexEntry{file_id, offset, static_cast<std::uint32_t>(total_size)};
-            } else if (decoded.flags == RecordFlags::Tombstone) {
-                index.erase(decoded.key);
+            if (decoded.flags == RecordFlags::Normal || decoded.flags == RecordFlags::Tombstone) {
+                if (!pending_batch.empty()) {
+                    if (!allow_tail_truncate) {
+                        return Status::Corruption;
+                    }
+                    needs_truncate = true;
+                    break;
+                }
+                if (decoded.flags == RecordFlags::Normal) {
+                    index[decoded.key] =
+                        IndexEntry{file_id, offset, static_cast<std::uint32_t>(total_size)};
+                } else {
+                    index.erase(decoded.key);
+                }
+            } else if (decoded.flags == RecordFlags::BatchPut ||
+                       decoded.flags == RecordFlags::BatchDel) {
+                if (decoded.key.empty()) {
+                    if (!allow_tail_truncate) {
+                        return Status::Corruption;
+                    }
+                    needs_truncate = true;
+                    break;
+                }
+                if (pending_batch.empty()) {
+                    batch_start_offset = offset;
+                }
+                pending_batch.push_back(PendingBatchOp{decoded.flags,
+                                                       std::move(decoded.key),
+                                                       offset,
+                                                       static_cast<std::uint32_t>(total_size)});
+            } else if (decoded.flags == RecordFlags::BatchCommit) {
+                bool commit_valid = !pending_batch.empty() &&
+                                    decoded.key.empty() &&
+                                    decoded.value.size() == 4U;
+                if (commit_valid) {
+                    const std::uint32_t expected_count = ReadUint32LE(
+                        reinterpret_cast<const std::uint8_t*>(decoded.value.data()));
+                    commit_valid = (static_cast<std::uint64_t>(expected_count) ==
+                                    static_cast<std::uint64_t>(pending_batch.size()));
+                }
+                if (!commit_valid) {
+                    if (!allow_tail_truncate) {
+                        return Status::Corruption;
+                    }
+                    needs_truncate = true;
+                    break;
+                }
+                for (const PendingBatchOp& op : pending_batch) {
+                    if (op.flags == RecordFlags::BatchPut) {
+                        index[op.key] = IndexEntry{file_id, op.offset, op.size};
+                    } else {
+                        index.erase(op.key);
+                    }
+                }
+                pending_batch.clear();
             }
 
             offset += total_size;
+            if (pending_batch.empty()) {
+                batch_start_offset = offset;
+            }
+        }
+
+        if (!pending_batch.empty()) {
+            if (!allow_tail_truncate) {
+                return Status::Corruption;
+            }
+            pending_batch.clear();
+            offset = batch_start_offset;
+            needs_truncate = true;
         }
 
         out_valid_offset = offset;
@@ -538,6 +616,26 @@ Status ScopedFile::Close() noexcept {
 
 }  // namespace detail
 
+void WriteBatch::Put(const std::string& key, const std::string& value) {
+    entries_.push_back(Entry{OpType::Put, key, value});
+}
+
+void WriteBatch::Del(const std::string& key) {
+    entries_.push_back(Entry{OpType::Del, key, ""});
+}
+
+void WriteBatch::Clear() {
+    entries_.clear();
+}
+
+std::size_t WriteBatch::Size() const {
+    return entries_.size();
+}
+
+bool WriteBatch::Empty() const {
+    return entries_.empty();
+}
+
 DB::DB(ConstructKey) {}
 
 DB::~DB() {
@@ -677,6 +775,48 @@ Status DB::RotateActiveFile() {
     return OpenActiveFile(next_id, 0, true);
 }
 
+Status DB::WriteBufferToActiveFile(const std::uint8_t* data,
+                                   std::size_t size,
+                                   std::uint32_t& out_file_id,
+                                   std::uint64_t& out_offset) {
+    if (!active_file_.IsOpen()) {
+        return Status::IoError;
+    }
+
+    const std::uint64_t total_size_u64 = static_cast<std::uint64_t>(size);
+    if (active_write_offset_ > 0 &&
+        (total_size_u64 > options_.max_file_size ||
+         active_write_offset_ > options_.max_file_size - total_size_u64)) {
+        const Status rot_status = RotateActiveFile();
+        if (rot_status != Status::Ok) {
+            return rot_status;
+        }
+    }
+
+    if (total_size_u64 > MaxFileOffset() ||
+        active_write_offset_ > MaxFileOffset() - total_size_u64) {
+        return Status::IoError;
+    }
+
+    if (active_file_.SeekTo(active_write_offset_) != Status::Ok) {
+        return Status::IoError;
+    }
+    if (active_file_.WriteExact(data, size) != Status::Ok) {
+        return Status::IoError;
+    }
+
+    const Status persist_status =
+        options_.sync_on_write ? active_file_.Sync() : active_file_.Flush();
+    if (persist_status != Status::Ok) {
+        return persist_status;
+    }
+
+    out_file_id = active_file_id_;
+    out_offset = active_write_offset_;
+    active_write_offset_ += total_size_u64;
+    return Status::Ok;
+}
+
 Status DB::AppendRecord(const Record& record,
                         std::uint32_t& out_file_id,
                         std::uint64_t& out_offset,
@@ -699,37 +839,14 @@ Status DB::AppendRecord(const Record& record,
         return Status::InvalidArgument;
     }
 
-    if (active_write_offset_ > 0 &&
-        (total_size_u64 > options_.max_file_size ||
-         active_write_offset_ > options_.max_file_size - total_size_u64)) {
-        const Status rot_status = RotateActiveFile();
-        if (rot_status != Status::Ok) {
-            return rot_status;
-        }
-    }
-
-    if (active_write_offset_ > MaxFileOffset() - total_size_u64) {
-        return Status::IoError;
-    }
-
     const std::vector<std::uint8_t> encoded = EncodeRecord(record);
-    if (active_file_.SeekTo(active_write_offset_) != Status::Ok) {
-        return Status::IoError;
-    }
-    if (active_file_.WriteExact(encoded.data(), encoded.size()) != Status::Ok) {
-        return Status::IoError;
-    }
-
-    const Status persist_status =
-        options_.sync_on_write ? active_file_.Sync() : active_file_.Flush();
-    if (persist_status != Status::Ok) {
-        return persist_status;
+    const Status status =
+        WriteBufferToActiveFile(encoded.data(), encoded.size(), out_file_id, out_offset);
+    if (status != Status::Ok) {
+        return status;
     }
 
-    out_file_id = active_file_id_;
-    out_offset = active_write_offset_;
     out_size = static_cast<std::uint32_t>(encoded.size());
-    active_write_offset_ += encoded.size();
     return Status::Ok;
 }
 
@@ -776,9 +893,11 @@ Status DB::ReadAndVerifyWithHandle(detail::ScopedFile& file,
     Record decoded;
     std::size_t consumed = 0;
     const DecodeStatus ds = DecodeRecord(buf.data(), buf.size(), decoded, consumed);
+    const bool valid_flag =
+        (decoded.flags == RecordFlags::Normal || decoded.flags == RecordFlags::BatchPut);
     if (ds != DecodeStatus::Ok ||
         consumed != buf.size() ||
-        decoded.flags != RecordFlags::Normal ||
+        !valid_flag ||
         decoded.key != expected_key) {
         return Status::Corruption;
     }
@@ -871,6 +990,90 @@ Status DB::Del(const std::string& key) {
     }
 
     index_.erase(it);
+    return Status::Ok;
+}
+
+Status DB::Write(const WriteBatch& batch) {
+    std::unique_lock<std::shared_mutex> lock(rw_mutex_);
+    if (!active_file_.IsOpen()) {
+        return Status::IoError;
+    }
+    if (batch.Empty()) {
+        return Status::Ok;
+    }
+
+    const std::size_t max_u32 = std::numeric_limits<std::uint32_t>::max();
+    const std::size_t max_size = std::numeric_limits<std::size_t>::max();
+    if (batch.entries_.size() > max_u32) {
+        return Status::InvalidArgument;
+    }
+
+    const std::size_t commit_record_size = kRecordHeaderSize + 4U;
+    std::size_t planned_total_bytes = commit_record_size;
+
+    for (const WriteBatch::Entry& entry : batch.entries_) {
+        if (entry.key.empty() || entry.key.size() > max_u32 || entry.value.size() > max_u32) {
+            return Status::InvalidArgument;
+        }
+        const std::uint64_t rec_size_u64 =
+            static_cast<std::uint64_t>(kRecordHeaderSize) + entry.key.size() + entry.value.size();
+        if (rec_size_u64 > max_u32 || rec_size_u64 > max_size) {
+            return Status::InvalidArgument;
+        }
+        const std::size_t rec_size = static_cast<std::size_t>(rec_size_u64);
+        if (rec_size > max_size - planned_total_bytes) {
+            return Status::InvalidArgument;
+        }
+        planned_total_bytes += rec_size;
+    }
+
+    struct PlannedIndexUpdate {
+        WriteBatch::OpType type = WriteBatch::OpType::Put;
+        std::string key;
+        std::uint64_t rel_offset = 0;
+        std::uint32_t size = 0;
+    };
+
+    std::vector<std::uint8_t> batch_buffer;
+    batch_buffer.reserve(planned_total_bytes);
+    std::vector<PlannedIndexUpdate> planned_updates;
+    planned_updates.reserve(batch.entries_.size());
+
+    for (const WriteBatch::Entry& entry : batch.entries_) {
+        const RecordFlags flag =
+            (entry.type == WriteBatch::OpType::Put) ? RecordFlags::BatchPut : RecordFlags::BatchDel;
+        const std::vector<std::uint8_t> encoded =
+            EncodeRecord(Record{flag, entry.key, entry.value});
+        const std::uint64_t rel_offset = static_cast<std::uint64_t>(batch_buffer.size());
+        batch_buffer.insert(batch_buffer.end(), encoded.begin(), encoded.end());
+        planned_updates.push_back(PlannedIndexUpdate{
+            entry.type, entry.key, rel_offset, static_cast<std::uint32_t>(encoded.size())});
+    }
+
+    std::uint8_t count_le[4]{};
+    WriteUint32LE(count_le, static_cast<std::uint32_t>(batch.entries_.size()));
+    const std::vector<std::uint8_t> commit_encoded = EncodeRecord(Record{
+        RecordFlags::BatchCommit,
+        "",
+        std::string(reinterpret_cast<const char*>(count_le), sizeof(count_le))});
+    batch_buffer.insert(batch_buffer.end(), commit_encoded.begin(), commit_encoded.end());
+
+    std::uint32_t batch_file_id = 0;
+    std::uint64_t batch_base_offset = 0;
+    const Status write_status = WriteBufferToActiveFile(
+        batch_buffer.data(), batch_buffer.size(), batch_file_id, batch_base_offset);
+    if (write_status != Status::Ok) {
+        return write_status;
+    }
+
+    for (const PlannedIndexUpdate& update : planned_updates) {
+        if (update.type == WriteBatch::OpType::Put) {
+            index_[update.key] =
+                IndexEntry{batch_file_id, batch_base_offset + update.rel_offset, update.size};
+        } else {
+            index_.erase(update.key);
+        }
+    }
     return Status::Ok;
 }
 
@@ -1022,6 +1225,7 @@ Status DB::Compact() {
     };
 
     std::vector<std::uint8_t> raw_bytes;
+    Record decoded_record;
     for (const CompactCandidate& item : candidates) {
         const Status bounds_status = ValidateIndexEntry(item.entry);
         if (bounds_status != Status::Ok) {
@@ -1040,10 +1244,15 @@ Status DB::Compact() {
         }
 
         const Status read_status = ReadAndVerifyWithHandle(
-            source_read_file, item.entry, item.key, nullptr, &raw_bytes);
+            source_read_file, item.entry, item.key, &decoded_record, &raw_bytes);
         if (read_status != Status::Ok) {
             abort_compaction();
             return read_status;
+        }
+
+        if (decoded_record.flags != RecordFlags::Normal) {
+            decoded_record.flags = RecordFlags::Normal;
+            raw_bytes = EncodeRecord(decoded_record);
         }
 
         const std::uint64_t rec_size = static_cast<std::uint64_t>(raw_bytes.size());

@@ -94,6 +94,9 @@ int RunBatchMode(bitcask::DB& db) {
     std::ios::sync_with_stdio(false);
     std::cin.tie(nullptr);
 
+    bool in_transaction = false;
+    bitcask::WriteBatch pending_batch;
+
     std::string line;
     while (std::getline(std::cin, line)) {
         if (!line.empty() && line.back() == '\r') {
@@ -120,9 +123,54 @@ int RunBatchMode(bitcask::DB& db) {
             return 0;
         }
 
+        if (cmd == "begin") {
+            if (cmd_end != std::string::npos && !IsBlankTail(line, cmd_end)) {
+                std::cerr << "Invalid arguments for 'begin'.\n";
+                db.Close();
+                return 1;
+            }
+            if (in_transaction) {
+                std::cerr << "Transaction already in progress.\n";
+                db.Close();
+                return 1;
+            }
+            pending_batch.Clear();
+            in_transaction = true;
+            std::cout << "OK\n" << std::flush;
+            continue;
+        }
+
+        if (cmd == "commit") {
+            if (cmd_end != std::string::npos && !IsBlankTail(line, cmd_end)) {
+                std::cerr << "Invalid arguments for 'commit'.\n";
+                db.Close();
+                return 1;
+            }
+            if (!in_transaction) {
+                std::cerr << "No transaction in progress.\n";
+                db.Close();
+                return 1;
+            }
+            const bitcask::Status status = db.Write(pending_batch);
+            pending_batch.Clear();
+            in_transaction = false;
+            if (status != bitcask::Status::Ok) {
+                std::cerr << "commit failed: " << StatusToString(status) << '\n';
+                db.Close();
+                return 1;
+            }
+            std::cout << "OK\n" << std::flush;
+            continue;
+        }
+
         if (cmd == "compact") {
             if (cmd_end != std::string::npos && !IsBlankTail(line, cmd_end)) {
                 std::cerr << "Invalid arguments for 'compact'.\n";
+                db.Close();
+                return 1;
+            }
+            if (in_transaction) {
+                std::cerr << "Cannot run 'compact' inside an active transaction.\n";
                 db.Close();
                 return 1;
             }
@@ -156,6 +204,11 @@ int RunBatchMode(bitcask::DB& db) {
             }
             const std::string key = line.substr(key_start, key_end - key_start);
             const std::string value = line.substr(key_end + 1);
+            if (in_transaction) {
+                pending_batch.Put(key, value);
+                std::cout << "OK\n" << std::flush;
+                continue;
+            }
             const bitcask::Status status = db.Put(key, value);
             if (status != bitcask::Status::Ok) {
                 std::cerr << "put failed: " << StatusToString(status) << '\n';
@@ -204,6 +257,12 @@ int RunBatchMode(bitcask::DB& db) {
                 std::cerr << "get failed: " << StatusToString(status) << '\n';
                 db.Close();
                 return 1;
+            }
+
+            if (in_transaction) {
+                pending_batch.Del(key);
+                std::cout << "OK\n" << std::flush;
+                continue;
             }
 
             const bitcask::Status status = db.Del(key);

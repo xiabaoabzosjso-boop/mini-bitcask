@@ -70,6 +70,36 @@ struct IndexEntry {
     std::uint32_t size = 0;
 };
 
+class DB;
+
+/// Atomic batch of Put/Del operations applied together via DB::Write().
+class WriteBatch {
+public:
+    WriteBatch() = default;
+
+    void Put(const std::string& key, const std::string& value);
+    void Del(const std::string& key);
+    void Clear();
+    std::size_t Size() const;
+    bool Empty() const;
+
+private:
+    friend class DB;
+
+    enum class OpType : std::uint8_t {
+        Put,
+        Del,
+    };
+
+    struct Entry {
+        OpType type = OpType::Put;
+        std::string key;
+        std::string value;
+    };
+
+    std::vector<Entry> entries_;
+};
+
 /// Multi-file append-only Bitcask storage engine with rotation, compaction, hint index, and in-memory index.
 class DB {
 private:
@@ -104,6 +134,9 @@ public:
     /// Appends a tombstone for an existing key and removes it from the index.
     Status Del(const std::string& key);
 
+    /// Atomically appends all Put/Del operations in batch with a trailing commit marker.
+    Status Write(const WriteBatch& batch);
+
     /// Rewrites live records into compacted data/hint files and removes stale logs.
     Status Compact();
 
@@ -116,6 +149,10 @@ public:
 private:
     Status OpenActiveFile(std::uint32_t file_id, std::uint64_t write_offset, bool create_file);
     Status RotateActiveFile();
+    Status WriteBufferToActiveFile(const std::uint8_t* data,
+                                   std::size_t size,
+                                   std::uint32_t& out_file_id,
+                                   std::uint64_t& out_offset);
     Status AppendRecord(const Record& record,
                         std::uint32_t& out_file_id,
                         std::uint64_t& out_offset,

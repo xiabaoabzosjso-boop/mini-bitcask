@@ -122,14 +122,14 @@ void TestTamperDetection() {
 
     // Flip 1 bit in:
     // - CRC byte 0
-    // - Flags byte 4 (0x00 -> 0x02 without updating CRC must fail CRC, not InvalidFlags)
+    // - Flags byte 4 (0x00 -> 0x05 without updating CRC must fail CRC, not InvalidFlags)
     // - KeySize byte 5 (5 -> 4, keeps total_size <= len)
     // - ValueSize byte 9 (7 -> 6, keeps total_size <= len)
     // - Key payload byte 13
     // - Value payload last byte
     const std::vector<std::pair<std::size_t, std::uint8_t>> bit_flips = {
         {0, static_cast<std::uint8_t>(0x01U)},
-        {4, static_cast<std::uint8_t>(0x02U)},
+        {4, static_cast<std::uint8_t>(0x05U)},
         {5, static_cast<std::uint8_t>(0x01U)},
         {9, static_cast<std::uint8_t>(0x01U)},
         {bitcask::kRecordHeaderSize, static_cast<std::uint8_t>(0x01U)},
@@ -181,19 +181,46 @@ void TestTruncationAndOverflowGuards() {
 
 void TestInvalidFlagsWithValidCrc() {
     const bitcask::Record base{bitcask::RecordFlags::Normal, "k", "v"};
-    std::vector<std::uint8_t> encoded = bitcask::EncodeRecord(base);
+    for (const std::uint8_t bad_flag : {static_cast<std::uint8_t>(0x05U),
+                                        static_cast<std::uint8_t>(0xFFU)}) {
+        std::vector<std::uint8_t> encoded = bitcask::EncodeRecord(base);
 
-    // Replace Flags with invalid value 0x02 and recompute CRC so CRC check passes.
-    encoded[4] = 0x02U;
-    const std::uint32_t new_crc = bitcask::ComputeCrc32(encoded.data() + 4, encoded.size() - 4);
-    WriteUint32LE(encoded.data(), new_crc);
+        // Replace Flags with invalid value (>= 0x05) and recompute CRC so CRC check passes.
+        encoded[4] = bad_flag;
+        const std::uint32_t new_crc = bitcask::ComputeCrc32(encoded.data() + 4, encoded.size() - 4);
+        WriteUint32LE(encoded.data(), new_crc);
 
-    bitcask::Record decoded;
-    std::size_t consumed = 99;
-    const bitcask::DecodeStatus status =
-        bitcask::DecodeRecord(encoded.data(), encoded.size(), decoded, consumed);
-    EXPECT_EQ(status, bitcask::DecodeStatus::InvalidFlags);
-    EXPECT_EQ(consumed, std::size_t{0});
+        bitcask::Record decoded;
+        std::size_t consumed = 99;
+        const bitcask::DecodeStatus status =
+            bitcask::DecodeRecord(encoded.data(), encoded.size(), decoded, consumed);
+        EXPECT_EQ(status, bitcask::DecodeStatus::InvalidFlags);
+        EXPECT_EQ(consumed, std::size_t{0});
+    }
+}
+
+void TestBatchFlagsRoundTrip() {
+    std::string commit_payload(4, '\0');
+    WriteUint32LE(reinterpret_cast<std::uint8_t*>(commit_payload.data()), 3U);
+
+    const std::vector<bitcask::Record> cases = {
+        {bitcask::RecordFlags::BatchPut, "batch_k1", "batch_v1"},
+        {bitcask::RecordFlags::BatchDel, "batch_k2", ""},
+        {bitcask::RecordFlags::BatchCommit, "", commit_payload},
+    };
+
+    for (const auto& input : cases) {
+        const std::vector<std::uint8_t> encoded = bitcask::EncodeRecord(input);
+        bitcask::Record decoded;
+        std::size_t consumed = 0;
+        const bitcask::DecodeStatus status =
+            bitcask::DecodeRecord(encoded.data(), encoded.size(), decoded, consumed);
+        EXPECT_EQ(status, bitcask::DecodeStatus::Ok);
+        EXPECT_EQ(consumed, encoded.size());
+        EXPECT_EQ(decoded.flags, input.flags);
+        EXPECT_EQ(decoded.key, input.key);
+        EXPECT_EQ(decoded.value, input.value);
+    }
 }
 
 void TestSequentialMultiRecordDecode() {
@@ -247,6 +274,7 @@ int main() {
     TestTamperDetection();
     TestTruncationAndOverflowGuards();
     TestInvalidFlagsWithValidCrc();
+    TestBatchFlagsRoundTrip();
     TestSequentialMultiRecordDecode();
 
     if (g_failures != 0) {

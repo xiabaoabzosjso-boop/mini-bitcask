@@ -252,7 +252,7 @@ void TestTailCorruptionRecovery() {
     {
         std::vector<std::uint8_t> bad_flags =
             bitcask::EncodeRecord({bitcask::RecordFlags::Normal, "bad", "flags"});
-        bad_flags[4] = 0x02U;
+        bad_flags[4] = 0x05U;
         const std::uint32_t crc =
             bitcask::ComputeCrc32(bad_flags.data() + 4, bad_flags.size() - 4);
         WriteUint32LE(bad_flags.data(), crc);
