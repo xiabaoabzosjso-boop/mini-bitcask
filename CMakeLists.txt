@@ -9,6 +9,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_library(bitcask_core STATIC
     src/crc32.cpp
     src/record.cpp
+    src/db.cpp
 )
 
 target_include_directories(bitcask_core
@@ -22,6 +23,18 @@ if(MSVC)
     target_compile_options(bitcask_core PRIVATE /W4)
 else()
     target_compile_options(bitcask_core PRIVATE -Wall -Wextra)
+endif()
+
+add_executable(bitcask_cli
+    src/main.cpp
+)
+
+target_link_libraries(bitcask_cli PRIVATE bitcask_core)
+
+if(MSVC)
+    target_compile_options(bitcask_cli PRIVATE /W4)
+else()
+    target_compile_options(bitcask_cli PRIVATE -Wall -Wextra)
 endif()
 
 enable_testing()
@@ -39,3 +52,45 @@ else()
 endif()
 
 add_test(NAME test_record COMMAND test_record)
+
+add_executable(test_db
+    tests/test_db.cpp
+)
+
+target_link_libraries(test_db PRIVATE bitcask_core)
+
+if(MSVC)
+    target_compile_options(test_db PRIVATE /W4)
+else()
+    target_compile_options(test_db PRIVATE -Wall -Wextra)
+endif()
+
+add_test(NAME test_db COMMAND test_db)
+
+add_executable(test_compaction
+    tests/test_compaction.cpp
+)
+
+target_link_libraries(test_compaction PRIVATE bitcask_core)
+
+if(MSVC)
+    target_compile_options(test_compaction PRIVATE /W4)
+else()
+    target_compile_options(test_compaction PRIVATE -Wall -Wextra)
+endif()
+
+add_test(NAME test_compaction COMMAND test_compaction)
+
+add_executable(test_hint
+    tests/test_hint.cpp
+)
+
+target_link_libraries(test_hint PRIVATE bitcask_core)
+
+if(MSVC)
+    target_compile_options(test_hint PRIVATE /W4)
+else()
+    target_compile_options(test_hint PRIVATE -Wall -Wextra)
+endif()
+
+add_test(NAME test_hint COMMAND test_hint)

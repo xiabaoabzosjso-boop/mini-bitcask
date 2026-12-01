@@ -1,3 +1,5 @@
 build/
 *.data
+*.hint
+*.tmp
 TASK.md
