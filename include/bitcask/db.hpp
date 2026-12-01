@@ -1,11 +1,12 @@
 #ifndef BITCASK_DB_HPP
 #define BITCASK_DB_HPP
 
+#include <cstddef>
 #include <cstdint>
-#include <deque>
+#include <cstdio>
 #include <filesystem>
-#include <fstream>
 #include <memory>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -22,8 +23,45 @@ enum class Status : std::uint8_t {
     InvalidArgument,
 };
 
+namespace detail {
+
+enum class FileOpenMode : std::uint8_t {
+    ReadOnly,
+    ReadWriteExisting,
+    CreateTruncate,
+};
+
+/// RAII wrapper around std::FILE* for binary I/O and OS-level disk synchronization.
+class ScopedFile {
+public:
+    ScopedFile() = default;
+    ~ScopedFile();
+
+    ScopedFile(const ScopedFile&) = delete;
+    ScopedFile& operator=(const ScopedFile&) = delete;
+
+    ScopedFile(ScopedFile&& other) noexcept;
+    ScopedFile& operator=(ScopedFile&& other) noexcept;
+
+    bool IsOpen() const noexcept { return fp_ != nullptr; }
+
+    Status Open(const std::filesystem::path& path, FileOpenMode mode);
+    Status SeekTo(std::uint64_t offset);
+    Status WriteExact(const void* data, std::size_t size);
+    Status ReadExact(void* data, std::size_t size);
+    Status Flush();
+    Status Sync();
+    Status Close() noexcept;
+
+private:
+    std::FILE* fp_ = nullptr;
+};
+
+}  // namespace detail
+
 struct Options {
     std::uint64_t max_file_size = 4ULL * 1024ULL * 1024ULL;
+    bool sync_on_write = false;
 };
 
 struct IndexEntry {
@@ -69,6 +107,9 @@ public:
     /// Rewrites live records into compacted data/hint files and removes stale logs.
     Status Compact();
 
+    /// Flushes buffered writes and syncs the active data file to OS disk storage.
+    Status Sync();
+
     /// Flushes and closes all underlying data files (idempotent).
     void Close();
 
@@ -79,23 +120,22 @@ private:
                         std::uint32_t& out_file_id,
                         std::uint64_t& out_offset,
                         std::uint32_t& out_size);
-    Status ReadAndVerifyRecord(const IndexEntry& entry,
-                               const std::string& expected_key,
-                               Record* out_record,
-                               std::vector<std::uint8_t>* out_raw_bytes);
-    Status GetReadStream(std::uint32_t file_id, std::ifstream*& out_stream);
-    void CloseReadHandles();
+    Status ValidateIndexEntry(const IndexEntry& entry) const;
+    Status ReadAndVerifyWithHandle(detail::ScopedFile& file,
+                                   const IndexEntry& entry,
+                                   const std::string& expected_key,
+                                   Record* out_record,
+                                   std::vector<std::uint8_t>* out_raw_bytes) const;
 
+    mutable std::shared_mutex rw_mutex_;
     std::filesystem::path dir_;
     Options options_;
     std::uint32_t active_file_id_ = 1;
     std::filesystem::path active_file_path_;
-    std::fstream active_file_;
+    detail::ScopedFile active_file_;
     std::uint64_t active_write_offset_ = 0;
     std::unordered_map<std::string, IndexEntry> index_;
     std::unordered_map<std::uint32_t, std::uint64_t> historical_file_sizes_;
-    std::unordered_map<std::uint32_t, std::ifstream> read_handles_;
-    std::deque<std::uint32_t> read_handle_fifo_;
 };
 
 }  // namespace bitcask

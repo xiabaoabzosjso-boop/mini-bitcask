@@ -2,10 +2,22 @@
 
 #include <algorithm>
 #include <cstring>
+#include <fstream>
 #include <iomanip>
 #include <limits>
+#include <mutex>
+#include <shared_mutex>
 #include <sstream>
 #include <utility>
+
+#if defined(_WIN32)
+#include <io.h>
+#include <share.h>
+#else
+#include <cerrno>
+#include <sys/types.h>
+#include <unistd.h>
+#endif
 
 #include "bitcask/record.hpp"
 
@@ -13,7 +25,14 @@ namespace bitcask {
 namespace {
 
 constexpr std::uint32_t kInitialFileId = 1;
-constexpr std::size_t kMaxCachedReadHandles = 64;
+
+constexpr std::uint64_t MaxFileOffset() noexcept {
+#if defined(_WIN32)
+    return static_cast<std::uint64_t>(std::numeric_limits<__int64>::max());
+#else
+    return static_cast<std::uint64_t>(std::numeric_limits<off_t>::max());
+#endif
+}
 
 struct DataFileInfo {
     std::uint32_t file_id = 0;
@@ -273,28 +292,6 @@ Status RecoverSingleLog(std::uint32_t file_id,
     return Status::Ok;
 }
 
-template <typename StreamT>
-Status ReadExactFromStream(StreamT& stream,
-                           std::uint64_t offset,
-                           std::uint32_t size,
-                           std::vector<std::uint8_t>& out_buf) {
-    out_buf.resize(size);
-    stream.clear();
-    stream.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
-    if (!stream) {
-        stream.clear();
-        return Status::IoError;
-    }
-
-    stream.read(reinterpret_cast<char*>(out_buf.data()), static_cast<std::streamsize>(size));
-    if (stream.gcount() != static_cast<std::streamsize>(size)) {
-        const bool hit_eof = stream.eof();
-        stream.clear();
-        return hit_eof ? Status::Corruption : Status::IoError;
-    }
-    return Status::Ok;
-}
-
 void CleanupTempFiles(const std::filesystem::path& dir, const std::vector<std::uint32_t>& file_ids) {
     for (const std::uint32_t cid : file_ids) {
         std::error_code ec;
@@ -385,6 +382,161 @@ bool TryRecoverFromHint(std::uint32_t file_id,
 }
 
 }  // namespace
+
+namespace detail {
+
+ScopedFile::~ScopedFile() {
+    (void)Close();
+}
+
+ScopedFile::ScopedFile(ScopedFile&& other) noexcept : fp_(other.fp_) {
+    other.fp_ = nullptr;
+}
+
+ScopedFile& ScopedFile::operator=(ScopedFile&& other) noexcept {
+    if (this != &other) {
+        (void)Close();
+        fp_ = other.fp_;
+        other.fp_ = nullptr;
+    }
+    return *this;
+}
+
+Status ScopedFile::Open(const std::filesystem::path& path, FileOpenMode mode) {
+    (void)Close();
+
+#if defined(_WIN32)
+    const wchar_t* mode_str = L"rb";
+    switch (mode) {
+        case FileOpenMode::ReadOnly:
+            mode_str = L"rb";
+            break;
+        case FileOpenMode::ReadWriteExisting:
+            mode_str = L"rb+";
+            break;
+        case FileOpenMode::CreateTruncate:
+            mode_str = L"wb+";
+            break;
+    }
+    std::FILE* fp = _wfsopen(path.c_str(), mode_str, _SH_DENYNO);
+#else
+    const char* mode_str = "rb";
+    switch (mode) {
+        case FileOpenMode::ReadOnly:
+            mode_str = "rb";
+            break;
+        case FileOpenMode::ReadWriteExisting:
+            mode_str = "rb+";
+            break;
+        case FileOpenMode::CreateTruncate:
+            mode_str = "wb+";
+            break;
+    }
+    std::FILE* fp = std::fopen(path.c_str(), mode_str);
+#endif
+
+    if (fp == nullptr) {
+        return Status::IoError;
+    }
+    fp_ = fp;
+    return Status::Ok;
+}
+
+Status ScopedFile::SeekTo(std::uint64_t offset) {
+    if (fp_ == nullptr || offset > MaxFileOffset()) {
+        return Status::IoError;
+    }
+#if defined(_WIN32)
+    if (_fseeki64(fp_, static_cast<__int64>(offset), SEEK_SET) != 0) {
+        std::clearerr(fp_);
+        return Status::IoError;
+    }
+#else
+    if (::fseeko(fp_, static_cast<off_t>(offset), SEEK_SET) != 0) {
+        std::clearerr(fp_);
+        return Status::IoError;
+    }
+#endif
+    return Status::Ok;
+}
+
+Status ScopedFile::WriteExact(const void* data, std::size_t size) {
+    if (fp_ == nullptr) {
+        return Status::IoError;
+    }
+    if (size == 0) {
+        return Status::Ok;
+    }
+    const std::size_t written = std::fwrite(data, 1U, size, fp_);
+    if (written != size) {
+        std::clearerr(fp_);
+        return Status::IoError;
+    }
+    return Status::Ok;
+}
+
+Status ScopedFile::ReadExact(void* data, std::size_t size) {
+    if (fp_ == nullptr) {
+        return Status::IoError;
+    }
+    if (size == 0) {
+        return Status::Ok;
+    }
+    const std::size_t read_bytes = std::fread(data, 1U, size, fp_);
+    if (read_bytes != size) {
+        const bool hit_eof = (std::feof(fp_) != 0);
+        std::clearerr(fp_);
+        return hit_eof ? Status::Corruption : Status::IoError;
+    }
+    return Status::Ok;
+}
+
+Status ScopedFile::Flush() {
+    if (fp_ == nullptr) {
+        return Status::IoError;
+    }
+    if (std::fflush(fp_) != 0) {
+        std::clearerr(fp_);
+        return Status::IoError;
+    }
+    return Status::Ok;
+}
+
+Status ScopedFile::Sync() {
+    const Status flush_status = Flush();
+    if (flush_status != Status::Ok) {
+        return flush_status;
+    }
+#if defined(_WIN32)
+    const int fd = _fileno(fp_);
+    if (fd < 0 || _commit(fd) != 0) {
+        return Status::IoError;
+    }
+#else
+    const int fd = ::fileno(fp_);
+    if (fd < 0) {
+        return Status::IoError;
+    }
+    while (::fsync(fd) != 0) {
+        if (errno == EINTR) {
+            continue;
+        }
+        return Status::IoError;
+    }
+#endif
+    return Status::Ok;
+}
+
+Status ScopedFile::Close() noexcept {
+    if (fp_ == nullptr) {
+        return Status::Ok;
+    }
+    std::FILE* fp = fp_;
+    fp_ = nullptr;
+    return (std::fclose(fp) == 0) ? Status::Ok : Status::IoError;
+}
+
+}  // namespace detail
 
 DB::DB(ConstructKey) {}
 
@@ -481,30 +633,19 @@ Status DB::Open(const std::filesystem::path& dir,
 }
 
 Status DB::OpenActiveFile(std::uint32_t file_id, std::uint64_t write_offset, bool create_file) {
-    if (write_offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+    if (write_offset > MaxFileOffset()) {
         return Status::IoError;
     }
 
     const std::filesystem::path data_path = DataFilePath(dir_, file_id);
-    if (create_file) {
-        std::ofstream creator(data_path, std::ios::binary | std::ios::trunc);
-        if (!creator.is_open()) {
-            return Status::IoError;
-        }
-        creator.flush();
-        if (!creator) {
-            return Status::IoError;
-        }
-    }
-
-    active_file_.open(data_path, std::ios::binary | std::ios::in | std::ios::out);
-    if (!active_file_.is_open()) {
+    const detail::FileOpenMode open_mode = create_file ? detail::FileOpenMode::CreateTruncate
+                                                       : detail::FileOpenMode::ReadWriteExisting;
+    if (active_file_.Open(data_path, open_mode) != Status::Ok) {
         return Status::IoError;
     }
 
-    active_file_.seekp(static_cast<std::streamoff>(write_offset), std::ios::beg);
-    if (!active_file_) {
-        active_file_.close();
+    if (active_file_.SeekTo(write_offset) != Status::Ok) {
+        (void)active_file_.Close();
         return Status::IoError;
     }
 
@@ -515,19 +656,21 @@ Status DB::OpenActiveFile(std::uint32_t file_id, std::uint64_t write_offset, boo
 }
 
 Status DB::RotateActiveFile() {
-    if (!active_file_.is_open()) {
+    if (!active_file_.IsOpen()) {
         return Status::IoError;
     }
     if (active_file_id_ == std::numeric_limits<std::uint32_t>::max()) {
         return Status::IoError;
     }
 
-    active_file_.flush();
-    if (!active_file_) {
-        active_file_.clear();
+    const Status flush_status =
+        options_.sync_on_write ? active_file_.Sync() : active_file_.Flush();
+    if (flush_status != Status::Ok) {
         return Status::IoError;
     }
-    active_file_.close();
+    if (active_file_.Close() != Status::Ok) {
+        return Status::IoError;
+    }
 
     historical_file_sizes_[active_file_id_] = active_write_offset_;
     const std::uint32_t next_id = active_file_id_ + 1;
@@ -538,7 +681,7 @@ Status DB::AppendRecord(const Record& record,
                         std::uint32_t& out_file_id,
                         std::uint64_t& out_offset,
                         std::uint32_t& out_size) {
-    if (!active_file_.is_open()) {
+    if (!active_file_.IsOpen()) {
         return Status::IoError;
     }
     if (record.key.empty()) {
@@ -565,26 +708,22 @@ Status DB::AppendRecord(const Record& record,
         }
     }
 
-    const std::uint64_t max_off =
-        static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max());
-    if (active_write_offset_ > max_off - total_size_u64) {
+    if (active_write_offset_ > MaxFileOffset() - total_size_u64) {
         return Status::IoError;
     }
 
     const std::vector<std::uint8_t> encoded = EncodeRecord(record);
-    active_file_.clear();
-    active_file_.seekp(static_cast<std::streamoff>(active_write_offset_), std::ios::beg);
-    if (!active_file_) {
-        active_file_.clear();
+    if (active_file_.SeekTo(active_write_offset_) != Status::Ok) {
+        return Status::IoError;
+    }
+    if (active_file_.WriteExact(encoded.data(), encoded.size()) != Status::Ok) {
         return Status::IoError;
     }
 
-    active_file_.write(reinterpret_cast<const char*>(encoded.data()),
-                       static_cast<std::streamsize>(encoded.size()));
-    active_file_.flush();
-    if (!active_file_) {
-        active_file_.clear();
-        return Status::IoError;
+    const Status persist_status =
+        options_.sync_on_write ? active_file_.Sync() : active_file_.Flush();
+    if (persist_status != Status::Ok) {
+        return persist_status;
     }
 
     out_file_id = active_file_id_;
@@ -594,40 +733,9 @@ Status DB::AppendRecord(const Record& record,
     return Status::Ok;
 }
 
-Status DB::GetReadStream(std::uint32_t file_id, std::ifstream*& out_stream) {
-    out_stream = nullptr;
-    const auto found = read_handles_.find(file_id);
-    if (found != read_handles_.end()) {
-        out_stream = &found->second;
-        return Status::Ok;
-    }
-
-    if (read_handles_.size() >= kMaxCachedReadHandles && !read_handle_fifo_.empty()) {
-        const std::uint32_t evict_id = read_handle_fifo_.front();
-        read_handle_fifo_.pop_front();
-        read_handles_.erase(evict_id);
-    }
-
-    std::ifstream stream(DataFilePath(dir_, file_id), std::ios::binary);
-    if (!stream.is_open()) {
-        return Status::IoError;
-    }
-
-    auto [inserted_it, inserted] = read_handles_.emplace(file_id, std::move(stream));
-    if (!inserted) {
-        return Status::IoError;
-    }
-    read_handle_fifo_.push_back(file_id);
-    out_stream = &inserted_it->second;
-    return Status::Ok;
-}
-
-Status DB::ReadAndVerifyRecord(const IndexEntry& entry,
-                               const std::string& expected_key,
-                               Record* out_record,
-                               std::vector<std::uint8_t>* out_raw_bytes) {
+Status DB::ValidateIndexEntry(const IndexEntry& entry) const {
     std::uint64_t file_limit = 0;
-    const bool use_active = (entry.file_id == active_file_id_ && active_file_.is_open());
+    const bool use_active = (entry.file_id == active_file_id_ && active_file_.IsOpen());
     if (use_active) {
         file_limit = active_write_offset_;
     } else {
@@ -638,28 +746,29 @@ Status DB::ReadAndVerifyRecord(const IndexEntry& entry,
         file_limit = size_it->second;
     }
 
-    const std::uint64_t max_off =
-        static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max());
     if (entry.size < kRecordHeaderSize ||
         entry.offset > file_limit ||
         entry.size > file_limit - entry.offset ||
-        entry.offset > max_off) {
+        entry.offset > MaxFileOffset()) {
         return Status::Corruption;
     }
+    return Status::Ok;
+}
 
+Status DB::ReadAndVerifyWithHandle(detail::ScopedFile& file,
+                                   const IndexEntry& entry,
+                                   const std::string& expected_key,
+                                   Record* out_record,
+                                   std::vector<std::uint8_t>* out_raw_bytes) const {
     std::vector<std::uint8_t> local_buf;
     std::vector<std::uint8_t>& buf = (out_raw_bytes != nullptr) ? *out_raw_bytes : local_buf;
+    buf.resize(entry.size);
 
-    Status read_status = Status::Ok;
-    if (use_active) {
-        read_status = ReadExactFromStream(active_file_, entry.offset, entry.size, buf);
-    } else {
-        std::ifstream* in = nullptr;
-        read_status = GetReadStream(entry.file_id, in);
-        if (read_status == Status::Ok) {
-            read_status = ReadExactFromStream(*in, entry.offset, entry.size, buf);
-        }
+    const Status seek_status = file.SeekTo(entry.offset);
+    if (seek_status != Status::Ok) {
+        return seek_status;
     }
+    const Status read_status = file.ReadExact(buf.data(), entry.size);
     if (read_status != Status::Ok) {
         return read_status;
     }
@@ -681,7 +790,8 @@ Status DB::ReadAndVerifyRecord(const IndexEntry& entry,
 }
 
 Status DB::Put(const std::string& key, const std::string& value) {
-    if (!active_file_.is_open()) {
+    std::unique_lock<std::shared_mutex> lock(rw_mutex_);
+    if (!active_file_.IsOpen()) {
         return Status::IoError;
     }
     if (key.empty()) {
@@ -702,7 +812,8 @@ Status DB::Put(const std::string& key, const std::string& value) {
 }
 
 Status DB::Get(const std::string& key, std::string& out_value) {
-    if (!active_file_.is_open()) {
+    std::shared_lock<std::shared_mutex> lock(rw_mutex_);
+    if (!active_file_.IsOpen()) {
         return Status::IoError;
     }
 
@@ -711,8 +822,23 @@ Status DB::Get(const std::string& key, std::string& out_value) {
         return Status::NotFound;
     }
 
+    const IndexEntry entry = it->second;
+    const Status bounds_status = ValidateIndexEntry(entry);
+    if (bounds_status != Status::Ok) {
+        return bounds_status;
+    }
+
+    // Use a local read-only handle under shared_lock so concurrent Get() calls never
+    // race on a shared seek/read stream, while shared_lock blocks Compact() from deleting files.
+    detail::ScopedFile local_read;
+    const Status open_status =
+        local_read.Open(DataFilePath(dir_, entry.file_id), detail::FileOpenMode::ReadOnly);
+    if (open_status != Status::Ok) {
+        return open_status;
+    }
+
     Record decoded;
-    const Status status = ReadAndVerifyRecord(it->second, key, &decoded, nullptr);
+    const Status status = ReadAndVerifyWithHandle(local_read, entry, key, &decoded, nullptr);
     if (status != Status::Ok) {
         return status;
     }
@@ -722,7 +848,8 @@ Status DB::Get(const std::string& key, std::string& out_value) {
 }
 
 Status DB::Del(const std::string& key) {
-    if (!active_file_.is_open()) {
+    std::unique_lock<std::shared_mutex> lock(rw_mutex_);
+    if (!active_file_.IsOpen()) {
         return Status::IoError;
     }
     if (key.empty()) {
@@ -747,8 +874,17 @@ Status DB::Del(const std::string& key) {
     return Status::Ok;
 }
 
+Status DB::Sync() {
+    std::unique_lock<std::shared_mutex> lock(rw_mutex_);
+    if (!active_file_.IsOpen()) {
+        return Status::IoError;
+    }
+    return active_file_.Sync();
+}
+
 Status DB::Compact() {
-    if (!active_file_.is_open()) {
+    std::unique_lock<std::shared_mutex> lock(rw_mutex_);
+    if (!active_file_.IsOpen()) {
         return Status::IoError;
     }
 
@@ -767,12 +903,14 @@ Status DB::Compact() {
     const std::uint64_t prev_active_offset = active_write_offset_;
     const bool prev_active_non_empty = (prev_active_offset > 0);
 
-    active_file_.flush();
-    if (!active_file_) {
-        active_file_.clear();
+    const Status pre_close_status =
+        options_.sync_on_write ? active_file_.Sync() : active_file_.Flush();
+    if (pre_close_status != Status::Ok) {
         return Status::IoError;
     }
-    active_file_.close();
+    if (active_file_.Close() != Status::Ok) {
+        return Status::IoError;
+    }
 
     if (prev_active_non_empty) {
         historical_file_sizes_[prev_active_id] = prev_active_offset;
@@ -781,7 +919,6 @@ Status DB::Compact() {
     std::sort(old_file_ids.begin(), old_file_ids.end());
 
     auto restore_active_on_abort = [&]() {
-        CloseReadHandles();
         if (prev_active_non_empty) {
             historical_file_sizes_.erase(prev_active_id);
         }
@@ -814,27 +951,35 @@ Status DB::Compact() {
     std::unordered_map<std::string, IndexEntry> new_index;
     new_index.reserve(candidates.size());
 
-    std::ofstream tmp_out;
-    std::ofstream hint_tmp_out;
+    detail::ScopedFile tmp_out;
+    detail::ScopedFile hint_tmp_out;
+    detail::ScopedFile source_read_file;
+    std::uint32_t source_read_file_id = 0;
     std::uint32_t current_tmp_id = 0;
     std::uint64_t current_tmp_offset = 0;
 
     auto close_current_tmp = [&]() -> Status {
-        const bool had_open = tmp_out.is_open() || hint_tmp_out.is_open();
+        const bool had_open = tmp_out.IsOpen() || hint_tmp_out.IsOpen();
         Status close_status = Status::Ok;
-        if (tmp_out.is_open()) {
-            tmp_out.flush();
-            if (!tmp_out) {
+        if (tmp_out.IsOpen()) {
+            const Status sync_status =
+                options_.sync_on_write ? tmp_out.Sync() : tmp_out.Flush();
+            if (sync_status != Status::Ok) {
                 close_status = Status::IoError;
             }
-            tmp_out.close();
+            if (tmp_out.Close() != Status::Ok) {
+                close_status = Status::IoError;
+            }
         }
-        if (hint_tmp_out.is_open()) {
-            hint_tmp_out.flush();
-            if (!hint_tmp_out) {
+        if (hint_tmp_out.IsOpen()) {
+            const Status sync_status =
+                options_.sync_on_write ? hint_tmp_out.Sync() : hint_tmp_out.Flush();
+            if (sync_status != Status::Ok) {
                 close_status = Status::IoError;
             }
-            hint_tmp_out.close();
+            if (hint_tmp_out.Close() != Status::Ok) {
+                close_status = Status::IoError;
+            }
         }
         if (close_status != Status::Ok) {
             return close_status;
@@ -846,12 +991,9 @@ Status DB::Compact() {
     };
 
     auto abort_compaction = [&]() {
-        if (tmp_out.is_open()) {
-            tmp_out.close();
-        }
-        if (hint_tmp_out.is_open()) {
-            hint_tmp_out.close();
-        }
+        (void)source_read_file.Close();
+        (void)tmp_out.Close();
+        (void)hint_tmp_out.Close();
         CleanupTempFiles(dir_, compact_file_ids);
         restore_active_on_abort();
     };
@@ -862,13 +1004,13 @@ Status DB::Compact() {
             return Status::IoError;
         }
         const std::uint32_t cid = next_file_id++;
-        tmp_out.open(TempDataFilePath(dir_, cid), std::ios::binary | std::ios::trunc);
-        if (!tmp_out.is_open()) {
+        if (tmp_out.Open(TempDataFilePath(dir_, cid), detail::FileOpenMode::CreateTruncate) !=
+            Status::Ok) {
             return Status::IoError;
         }
-        hint_tmp_out.open(TempHintFilePath(dir_, cid), std::ios::binary | std::ios::trunc);
-        if (!hint_tmp_out.is_open()) {
-            tmp_out.close();
+        if (hint_tmp_out.Open(TempHintFilePath(dir_, cid), detail::FileOpenMode::CreateTruncate) !=
+            Status::Ok) {
+            (void)tmp_out.Close();
             std::error_code rm_ec;
             std::filesystem::remove(TempDataFilePath(dir_, cid), rm_ec);
             return Status::IoError;
@@ -881,15 +1023,31 @@ Status DB::Compact() {
 
     std::vector<std::uint8_t> raw_bytes;
     for (const CompactCandidate& item : candidates) {
-        const Status read_status =
-            ReadAndVerifyRecord(item.entry, item.key, nullptr, &raw_bytes);
+        const Status bounds_status = ValidateIndexEntry(item.entry);
+        if (bounds_status != Status::Ok) {
+            abort_compaction();
+            return bounds_status;
+        }
+
+        if (!source_read_file.IsOpen() || source_read_file_id != item.entry.file_id) {
+            (void)source_read_file.Close();
+            if (source_read_file.Open(DataFilePath(dir_, item.entry.file_id),
+                                      detail::FileOpenMode::ReadOnly) != Status::Ok) {
+                abort_compaction();
+                return Status::IoError;
+            }
+            source_read_file_id = item.entry.file_id;
+        }
+
+        const Status read_status = ReadAndVerifyWithHandle(
+            source_read_file, item.entry, item.key, nullptr, &raw_bytes);
         if (read_status != Status::Ok) {
             abort_compaction();
             return read_status;
         }
 
         const std::uint64_t rec_size = static_cast<std::uint64_t>(raw_bytes.size());
-        const bool need_rotate = !tmp_out.is_open() ||
+        const bool need_rotate = !tmp_out.IsOpen() ||
                                  (current_tmp_offset > 0 &&
                                   (rec_size > options_.max_file_size ||
                                    current_tmp_offset > options_.max_file_size - rec_size));
@@ -900,16 +1058,15 @@ Status DB::Compact() {
             }
         }
 
-        tmp_out.write(reinterpret_cast<const char*>(raw_bytes.data()),
-                      static_cast<std::streamsize>(raw_bytes.size()));
+        if (tmp_out.WriteExact(raw_bytes.data(), raw_bytes.size()) != Status::Ok) {
+            abort_compaction();
+            return Status::IoError;
+        }
 
         const HintRecord hint{
             current_tmp_offset, static_cast<std::uint32_t>(raw_bytes.size()), item.key};
         const std::vector<std::uint8_t> hint_bytes = EncodeHintRecord(hint);
-        hint_tmp_out.write(reinterpret_cast<const char*>(hint_bytes.data()),
-                           static_cast<std::streamsize>(hint_bytes.size()));
-
-        if (!tmp_out || !hint_tmp_out) {
+        if (hint_tmp_out.WriteExact(hint_bytes.data(), hint_bytes.size()) != Status::Ok) {
             abort_compaction();
             return Status::IoError;
         }
@@ -918,6 +1075,8 @@ Status DB::Compact() {
             current_tmp_id, current_tmp_offset, static_cast<std::uint32_t>(raw_bytes.size())};
         current_tmp_offset += rec_size;
     }
+
+    (void)source_read_file.Close();
 
     if (close_current_tmp() != Status::Ok) {
         abort_compaction();
@@ -943,9 +1102,8 @@ Status DB::Compact() {
         }
     }
 
-    // Step 4: Switch index/metadata, close all old read handles (Windows lock safety),
-    // and delete old *.data and *.hint files in ascending file_id order to prevent tombstone resurrection.
-    CloseReadHandles();
+    // Step 4: Switch index/metadata and delete old *.data and *.hint files in ascending file_id
+    // order to prevent tombstone resurrection.
     index_ = std::move(new_index);
     historical_file_sizes_ = std::move(new_file_sizes);
 
@@ -971,17 +1129,15 @@ Status DB::Compact() {
     return OpenActiveFile(last_compact_id + 1, 0, true);
 }
 
-void DB::CloseReadHandles() {
-    read_handles_.clear();
-    read_handle_fifo_.clear();
-}
-
 void DB::Close() {
-    if (active_file_.is_open()) {
-        active_file_.flush();
-        active_file_.close();
+    std::unique_lock<std::shared_mutex> lock(rw_mutex_);
+    if (active_file_.IsOpen()) {
+        (void)active_file_.Flush();
+        if (options_.sync_on_write) {
+            (void)active_file_.Sync();
+        }
+        (void)active_file_.Close();
     }
-    CloseReadHandles();
     index_.clear();
     historical_file_sizes_.clear();
     active_write_offset_ = 0;

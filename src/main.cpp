@@ -28,11 +28,11 @@ const char* StatusToString(bitcask::Status status) {
 void PrintUsage(const char* prog) {
     const char* name = (prog != nullptr && prog[0] != '\0') ? prog : "bitcask_cli";
     std::cerr << "Usage:\n"
-              << "  " << name << " <db_dir> put <key> <value> [--max-file-size <bytes>]\n"
+              << "  " << name << " <db_dir> put <key> <value> [--max-file-size <bytes>] [--sync]\n"
               << "  " << name << " <db_dir> get <key> [--max-file-size <bytes>]\n"
-              << "  " << name << " <db_dir> del <key> [--max-file-size <bytes>]\n"
+              << "  " << name << " <db_dir> del <key> [--max-file-size <bytes>] [--sync]\n"
               << "  " << name << " <db_dir> compact [--max-file-size <bytes>]\n"
-              << "  " << name << " <db_dir> batch [--max-file-size <bytes>]\n";
+              << "  " << name << " <db_dir> batch [--max-file-size <bytes>] [--sync]\n";
 }
 
 bool ParsePositiveUint64(const char* text, std::uint64_t& out_value) {
@@ -64,17 +64,26 @@ bool ParsePositiveUint64(const char* text, std::uint64_t& out_value) {
 bool ParseTrailingOptions(int argc,
                           char* argv[],
                           int option_start,
+                          bool allow_sync,
                           bitcask::Options& out_options) {
-    if (option_start == argc) {
-        return true;
+    for (int i = option_start; i < argc;) {
+        const std::string arg(argv[i]);
+        if (arg == "--max-file-size") {
+            if (i + 1 >= argc || !ParsePositiveUint64(argv[i + 1], out_options.max_file_size)) {
+                return false;
+            }
+            i += 2;
+        } else if (arg == "--sync") {
+            if (!allow_sync) {
+                return false;
+            }
+            out_options.sync_on_write = true;
+            ++i;
+        } else {
+            return false;
+        }
     }
-    if (option_start + 2 != argc) {
-        return false;
-    }
-    if (std::string(argv[option_start]) != "--max-file-size") {
-        return false;
-    }
-    return ParsePositiveUint64(argv[option_start + 1], out_options.max_file_size);
+    return true;
 }
 
 bool IsBlankTail(const std::string& line, std::size_t pos) {
@@ -233,35 +242,39 @@ int main(int argc, char* argv[]) {
     const std::string command(argv[2]);
     bitcask::Options options;
     int option_start = 0;
+    bool allow_sync = false;
 
     if (command == "put") {
-        if (argc != 5 && argc != 7) {
+        if (argc < 5) {
             std::cerr << "Invalid arguments for 'put'.\n";
             PrintUsage(argv[0]);
             return 1;
         }
         option_start = 5;
+        allow_sync = true;
     } else if (command == "get" || command == "del") {
-        if (argc != 4 && argc != 6) {
+        if (argc < 4) {
             std::cerr << "Invalid arguments for '" << command << "'.\n";
             PrintUsage(argv[0]);
             return 1;
         }
         option_start = 4;
+        allow_sync = (command == "del");
     } else if (command == "compact" || command == "batch") {
-        if (argc != 3 && argc != 5) {
+        if (argc < 3) {
             std::cerr << "Invalid arguments for '" << command << "'.\n";
             PrintUsage(argv[0]);
             return 1;
         }
         option_start = 3;
+        allow_sync = (command == "batch");
     } else {
         std::cerr << "Unknown command: " << command << '\n';
         PrintUsage(argv[0]);
         return 1;
     }
 
-    if (!ParseTrailingOptions(argc, argv, option_start, options)) {
+    if (!ParseTrailingOptions(argc, argv, option_start, allow_sync, options)) {
         std::cerr << "Invalid options.\n";
         PrintUsage(argv[0]);
         return 1;

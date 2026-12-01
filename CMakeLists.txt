@@ -6,6 +6,8 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+find_package(Threads REQUIRED)
+
 add_library(bitcask_core STATIC
     src/crc32.cpp
     src/record.cpp
@@ -16,6 +18,8 @@ target_include_directories(bitcask_core
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+
+target_link_libraries(bitcask_core PUBLIC Threads::Threads)
 
 target_compile_features(bitcask_core PUBLIC cxx_std_17)
 
@@ -94,3 +98,17 @@ else()
 endif()
 
 add_test(NAME test_hint COMMAND test_hint)
+
+add_executable(test_concurrency
+    tests/test_concurrency.cpp
+)
+
+target_link_libraries(test_concurrency PRIVATE bitcask_core Threads::Threads)
+
+if(MSVC)
+    target_compile_options(test_concurrency PRIVATE /W4)
+else()
+    target_compile_options(test_concurrency PRIVATE -Wall -Wextra)
+endif()
+
+add_test(NAME test_concurrency COMMAND test_concurrency)

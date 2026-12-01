@@ -18,7 +18,9 @@ def assert_true(cond: bool, msg: str) -> None:
 class BatchSession:
     """Manages a persistent bitcask_cli batch subprocess over stdin/stdout pipes."""
 
-    def __init__(self, cli_path: Path, db_dir: Path, max_file_size: int) -> None:
+    def __init__(
+        self, cli_path: Path, db_dir: Path, max_file_size: int, sync: bool = False
+    ) -> None:
         cmd = [
             str(cli_path),
             str(db_dir),
@@ -26,6 +28,8 @@ class BatchSession:
             "--max-file-size",
             str(max_file_size),
         ]
+        if sync:
+            cmd.append("--sync")
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -87,6 +91,32 @@ def collect_data_stats(db_dir: Path) -> tuple[list[Path], int]:
     files = sorted(db_dir.glob("*.data"))
     total_bytes = sum(p.stat().st_size for p in files)
     return files, total_bytes
+
+
+def run_sync_write_bench(
+    cli_path: Path, db_dir: Path, max_file_size: int, num_writes: int, sync: bool
+) -> tuple[float, float]:
+    expected_vals: list[tuple[str, str]] = []
+    with BatchSession(cli_path, db_dir, max_file_size, sync=sync) as session:
+        t0 = time.perf_counter()
+        for i in range(num_writes):
+            key = f"sync_cmp_{i:04d}"
+            val = f"sync_val_{i:04d}_" + ("z" * 48)
+            resp = session.send(f"put {key} {val}")
+            assert_true(resp == "OK", f"sync bench put failed for {key} (sync={sync}): {resp!r}")
+            expected_vals.append((key, val))
+        elapsed = time.perf_counter() - t0
+
+    with BatchSession(cli_path, db_dir, max_file_size, sync=False) as verify_session:
+        for key, val in expected_vals:
+            resp = verify_session.send(f"get {key}")
+            assert_true(
+                resp == val,
+                f"sync bench verify mismatch for {key} (sync={sync}): expected {val!r}, got {resp!r}",
+            )
+
+    ops_per_sec = num_writes / elapsed if elapsed > 0 else 0.0
+    return elapsed, ops_per_sec
 
 
 def main() -> int:
@@ -195,7 +225,22 @@ def main() -> int:
             read_ops = len(verify_keys)
             read_ops_per_sec = read_ops / read_elapsed if read_elapsed > 0 else 0.0
 
-    print("=== Mini-Bitcask Round 3 Benchmark & Compaction Summary ===")
+        # Phase 3: Small-scale --sync OFF vs --sync ON write throughput comparison.
+        sync_num_writes = 200
+        sync_off_dir = Path(tmp) / "sync_off_db"
+        sync_on_dir = Path(tmp) / "sync_on_db"
+        sync_off_elapsed, sync_off_ops = run_sync_write_bench(
+            cli_path, sync_off_dir, max_file_size, sync_num_writes, sync=False
+        )
+        sync_on_elapsed, sync_on_ops = run_sync_write_bench(
+            cli_path, sync_on_dir, max_file_size, sync_num_writes, sync=True
+        )
+
+    sync_off_ms_per_op = (sync_off_elapsed * 1000.0) / sync_num_writes
+    sync_on_ms_per_op = (sync_on_elapsed * 1000.0) / sync_num_writes
+    sync_slowdown = sync_off_ops / sync_on_ops if sync_on_ops > 0 else 0.0
+
+    print("=== Mini-Bitcask Benchmark & Compaction Summary ===")
     print(f"CLI executable          : {cli_path}")
     print(f"Max file size           : {max_file_size} bytes")
     print(f"Write workload          : {num_keys} puts + {num_overwrites} overwrites + {num_deletes} dels = {write_ops} ops")
@@ -206,6 +251,16 @@ def main() -> int:
     print(f"Space reclaimed         : {reclaimed_bytes:,} bytes ({reclaimed_pct:.2f}%)")
     print(f"Restart read check      : {len(expected)} live + {len(deleted_keys)} deleted = {read_ops} ops")
     print(f"Read time / throughput  : {read_elapsed:.4f} s | {read_ops_per_sec:,.1f} ops/sec")
+    print(f"--- Sync-on-Write Comparison ({sync_num_writes} puts) ---")
+    print(
+        f"--sync OFF (fflush)     : {sync_off_elapsed:.4f} s | "
+        f"{sync_off_ops:,.1f} ops/sec ({sync_off_ms_per_op:.3f} ms/op)"
+    )
+    print(
+        f"--sync ON  (OS sync)    : {sync_on_elapsed:.4f} s | "
+        f"{sync_on_ops:,.1f} ops/sec ({sync_on_ms_per_op:.3f} ms/op)"
+    )
+    print(f"Sync overhead ratio     : {sync_slowdown:.2f}x slower with --sync ON")
     print("All benchmark and compaction assertions passed.")
     return 0
 
