@@ -1,5 +1,7 @@
 # Mini-Bitcask
 
+[![CI](https://github.com/xiabaoabzosjso-boop/mini-bitcask/actions/workflows/ci.yml/badge.svg)](https://github.com/xiabaoabzosjso-boop/mini-bitcask/actions/workflows/ci.yml)
+
 基于 C++17 标准库实现的轻量级持久化键值存储引擎（零第三方依赖），参照 Bitcask 日志追加式存储模型设计，支持原子批量写入（`WriteBatch`）与崩溃自动回滚、线程安全的并发读写控制、OS 级持久性落盘、数据完整性校验、崩溃尾部截断恢复、多文件切分、安全 Compaction 以及 Hint 索引加速启动。
 
 ## 核心特性

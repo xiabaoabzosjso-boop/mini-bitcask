@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ windows-latest, ubuntu-latest ]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Configure and Build (Windows Release)
+        if: runner.os == 'Windows'
+        run: |
+          cmake -S . -B build
+          cmake --build build --config Release
+
+      - name: Configure and Build (Ubuntu Release)
+        if: runner.os == 'Linux'
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+
+      - name: Run C++ Unit Tests (Windows)
+        if: runner.os == 'Windows'
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Run C++ Unit Tests (Ubuntu)
+        if: runner.os == 'Linux'
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Run Python Tests and Benchmarks (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          python scripts/test_recovery.py --cli build/Release/bitcask_cli.exe
+          python scripts/bench_and_compact.py --cli build/Release/bitcask_cli.exe
+          python scripts/bench_recovery.py --cli build/Release/bitcask_cli.exe
+
+      - name: Run Python Tests and Benchmarks (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          python3 scripts/test_recovery.py --cli ./build/bitcask_cli
+          python3 scripts/bench_and_compact.py --cli ./build/bitcask_cli
+          python3 scripts/bench_recovery.py --cli ./build/bitcask_cli
